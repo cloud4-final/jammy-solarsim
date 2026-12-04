@@ -144,12 +144,22 @@ func loadReadings(csvPath string) ([]reading, error) {
 		if err != nil {
 			return nil, err
 		}
+		st := pb.Status(stNum)
+		if st == pb.Status_STATUS_UNSPECIFIED {
+			if pwr == 0 && irr == 0 {
+				st = pb.Status_STATUS_OFFLINE
+			} else {
+				st = pb.Status_STATUS_OK
+			}
+		} else if st < pb.Status_STATUS_OK || st > pb.Status_STATUS_OFFLINE {
+			st = pb.Status_STATUS_DEGRADED
+		}
 		out = append(out, reading{
 			inverterIdx:   idx,
 			powerKw:       clamp(pwr, 0, 100000),
 			irradianceWm2: clamp(irr, 0, 1500),
 			temperatureC:  clamp(temp, -40, 90),
-			status:        pb.Status(stNum),
+			status:        st,
 		})
 	}
 	if len(out) == 0 {

@@ -68,7 +68,8 @@ func TestEmbeddedCSVAndZstdCompression(t *testing.T) {
 		}
 		if sr.AssetId != ev.RoutingKey || sr.PowerKw < 0 || sr.PowerKw > 100000 ||
 			sr.IrradianceWm2 < 0 || sr.IrradianceWm2 > 1500 ||
-			sr.TemperatureC < -40 || sr.TemperatureC > 90 {
+			sr.TemperatureC < -40 || sr.TemperatureC > 90 ||
+			sr.Status < pb.Status_STATUS_OK || sr.Status > pb.Status_STATUS_OFFLINE {
 			t.Fatalf("reading out of gate bounds: %+v", &sr)
 		}
 	}
