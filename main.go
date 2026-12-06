@@ -626,10 +626,25 @@ func main() {
 	flag.IntVar(&cfg.maxInFlight, "max-in-flight", 64, "max concurrent requests per target")
 	flag.BoolVar(&cfg.dryRun, "dry-run", false, "generate batches locally and print zstd compression stats without HTTP")
 	flag.IntVar(&cfg.dryRunBatches, "dry-run-batches", 50, "number of batches for -dry-run")
+	var plantIDsRaw, listen string
+	var commands bool
+	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")
+	flag.StringVar(&listen, "listen", ":8080", "command/metrics listen address (fleet mode)")
+	flag.BoolVar(&commands, "commands", true, "serve POST /v1/commands (fleet mode)")
 	flag.Parse()
+	intervalSet := false
+	flag.Visit(func(fl *flag.Flag) {
+		if fl.Name == "interval" {
+			intervalSet = true
+		}
+	})
 
-	if cfg.mode != "rate" && cfg.mode != "plant" {
-		log.Fatalf("invalid -mode %q: want rate or plant", cfg.mode)
+	if cfg.mode != "rate" && cfg.mode != "plant" && cfg.mode != "fleet" {
+		log.Fatalf("invalid -mode %q: want rate, plant or fleet", cfg.mode)
+	}
+	if cfg.mode == "fleet" && cfg.dryRun {
+		fmt.Fprintln(os.Stderr, "-dry-run is not supported with -mode fleet")
+		os.Exit(2)
 	}
 	if cfg.compress != "none" && cfg.compress != "zstd" {
 		log.Fatalf("invalid -compress %q: want none or zstd", cfg.compress)
@@ -649,6 +664,23 @@ func main() {
 	readings, err := loadReadings(cfg.csvPath)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if cfg.mode == "fleet" {
+		ids, err := parseIDs(plantIDsRaw)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if !intervalSet {
+			cfg.interval = 5 * time.Second
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err = runFleet(ctx, fleetConfig{ids: ids, targets: cfg.targets, listen: listen,
+			interval: cfg.interval, commands: commands}, readings)
+		stop()
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	var sum *summary
 	if cfg.dryRun {
