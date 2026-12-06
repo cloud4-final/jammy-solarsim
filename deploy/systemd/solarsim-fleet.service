@@ -1,0 +1,11 @@
+[Unit]
+Description=JAMMY solarsim fleet
+After=network-online.target
+
+[Service]
+ExecStart=%h/solarsim/solarsim -mode fleet -csv %h/solarsim/fleet_test.csv -targets <INGEST_A1_URL>,<INGEST_A2_URL> -listen <LISTEN_ADDR>:8080 -interval 5s
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
