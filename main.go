@@ -268,18 +268,26 @@ func (e *batchEncoder) nextBatch(events int, now time.Time) (batchID string, raw
 	return batchID, len(raw), wire, nil
 }
 
-func sendBatch(ctx context.Context, client *http.Client, baseURL, batchID, compress string, rawLen int, wire []byte) sample {
-	started := time.Now()
-	s := sample{rawBytes: rawLen, wireBytes: len(wire)}
+func newBatchRequest(ctx context.Context, baseURL, compress string, wire []byte) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/batches", bytes.NewReader(wire))
 	if err != nil {
-		s.durationMS = float64(time.Since(started)) / float64(time.Millisecond)
-		return s
+		return nil, err
 	}
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	if compress == "zstd" {
 		req.Header.Set("Content-Encoding", "zstd")
+	}
+	return req, nil
+}
+
+func sendBatch(ctx context.Context, client *http.Client, baseURL, batchID, compress string, rawLen int, wire []byte) sample {
+	started := time.Now()
+	s := sample{rawBytes: rawLen, wireBytes: len(wire)}
+	req, err := newBatchRequest(ctx, baseURL, compress, wire)
+	if err != nil {
+		s.durationMS = float64(time.Since(started)) / float64(time.Millisecond)
+		return s
 	}
 	resp, err := client.Do(req)
 	s.durationMS = float64(time.Since(started)) / float64(time.Millisecond)
@@ -599,12 +607,55 @@ func parseTargets(raw string) ([]string, error) {
 		addr := strings.TrimRight(strings.TrimSpace(item), "/")
 		u, err := url.Parse(addr)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || seen[addr] {
-			return nil, fmt.Errorf("invalid target URL %q", item)
+			return nil, fmt.Errorf("invalid or duplicate target URL at position %d", len(out)+1)
 		}
 		seen[addr] = true
 		out = append(out, addr)
 	}
 	return out, nil
+}
+
+func parseEnvFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	explicit := map[string]bool{}
+	fs.Visit(func(fl *flag.Flag) { explicit[fl.Name] = true })
+	setFromEnv := func(name string) error {
+		if explicit[name] {
+			return nil
+		}
+		key := "SOLARSIM_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+		if value, ok := os.LookupEnv(key); ok {
+			if err := fs.Set(name, value); err != nil {
+				return fmt.Errorf("invalid value for %s", key)
+			}
+		}
+		return nil
+	}
+
+	fleetMode := false
+	if mode := fs.Lookup("mode"); mode != nil {
+		if err := setFromEnv(mode.Name); err != nil {
+			return err
+		}
+		fleetMode = mode.Value.String() == "fleet"
+	}
+	var envErr error
+	fs.VisitAll(func(fl *flag.Flag) {
+		if fl.Name == "mode" || envErr != nil {
+			return
+		}
+		if !fleetMode {
+			switch fl.Name {
+			case "plant-ids", "listen", "commands", "fallback-targets",
+				"send-timeout", "failover-after", "probe-interval", "state-file":
+				return
+			}
+		}
+		envErr = setFromEnv(fl.Name)
+	})
+	return envErr
 }
 
 func main() {
@@ -626,12 +677,19 @@ func main() {
 	flag.IntVar(&cfg.maxInFlight, "max-in-flight", 64, "max concurrent requests per target")
 	flag.BoolVar(&cfg.dryRun, "dry-run", false, "generate batches locally and print zstd compression stats without HTTP")
 	flag.IntVar(&cfg.dryRunBatches, "dry-run-batches", 50, "number of batches for -dry-run")
-	var plantIDsRaw, listen string
-	var commands bool
+	var plantIDsRaw, fallbackCSV string
+	var fleetCfg fleetConfig
 	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")
-	flag.StringVar(&listen, "listen", ":8080", "command/metrics listen address (fleet mode)")
-	flag.BoolVar(&commands, "commands", true, "serve POST /v1/commands (fleet mode)")
-	flag.Parse()
+	flag.StringVar(&fleetCfg.listen, "listen", ":8080", "comma-separated command/metrics listen addresses (fleet mode)")
+	flag.BoolVar(&fleetCfg.commands, "commands", true, "serve POST /v1/commands (fleet mode)")
+	flag.StringVar(&fallbackCSV, "fallback-targets", "", "comma-separated fallback ingest base URLs (fleet mode)")
+	flag.DurationVar(&fleetCfg.sendTimeout, "send-timeout", 3*time.Second, "per-target request timeout (fleet mode)")
+	flag.IntVar(&fleetCfg.failoverAfter, "failover-after", 3, "consecutive failed sends required for every primary URL before failover")
+	flag.DurationVar(&fleetCfg.probeInterval, "probe-interval", 15*time.Second, "primary probe interval while on fallback")
+	flag.StringVar(&fleetCfg.stateFile, "state-file", "", "persistent command state path (fleet mode)")
+	if err := parseEnvFlags(flag.CommandLine, os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
 	intervalSet := false
 	flag.Visit(func(fl *flag.Flag) {
 		if fl.Name == "interval" {
@@ -674,8 +732,15 @@ func main() {
 			cfg.interval = 5 * time.Second
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err = runFleet(ctx, fleetConfig{ids: ids, targets: cfg.targets, listen: listen,
-			interval: cfg.interval, commands: commands}, readings)
+		fleetCfg.fallback, err = parseTargets(fallbackCSV)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if cfg.interval <= 0 || cfg.interval > time.Duration(math.MaxInt64/3) || fleetCfg.sendTimeout <= 0 || fleetCfg.failoverAfter < 1 || fleetCfg.probeInterval <= 0 {
+			log.Fatal("fleet requires positive -interval, -send-timeout, -failover-after and -probe-interval")
+		}
+		fleetCfg.ids, fleetCfg.targets, fleetCfg.interval = ids, cfg.targets, cfg.interval
+		err = runFleet(ctx, fleetCfg, readings)
 		stop()
 		if err != nil {
 			log.Fatal(err)
