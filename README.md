@@ -1,103 +1,81 @@
 # jammy-solarsim
 
-Standalone solar plant telemetry load simulator for JAMMY (`POST /v1/batches`, `Profile="solar"`).
+JAMMY 수집기로 태양광 텔레메트리를 보냅니다. 기본 CSV에는 인버터 22대의 실측 데이터가 들어 있습니다. `fleet` 모드는 고정된 발전소 ID를 사용하고 출력 제한 명령을 반영합니다.
 
-- Embedded dataset: `data/plant1_solar.csv` (68,778 real grid-scale inverter telemetry rows across 22 inverters)
-- Default HTTP encoding: `-compress none` (uncompressed `application/x-protobuf` -> `80+ MB/s` sustained even on 4 vCPU VMs)
-- Optional `-compress zstd` (`~89.3%` wire compression)
+## 빠른 시작
 
-## Quick Start (Linux amd64 / jammy-load)
+`make build`로 현재 OS용 `./solarsim`을 빌드합니다. Linux amd64용 파일은 `make dist`로 빌드합니다. 예제에서 `<ingest-a1-url>` 같은 값은 접속 가능한 HTTP(S) 주소로 바꿉니다.
 
-```bash
-# Download release binary or build from source:
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o solarsim .
+| 시나리오 | 실행 |
+| --- | --- |
+| Fleet 텔레메트리만 전송 | `./solarsim -mode fleet -csv testdata/fleet_test.csv -targets '<ingest-a1-url>,<ingest-a2-url>' -commands=false` |
+| 출력 제한 명령 한 건 | Fleet에서 `-commands=true`를 사용합니다. 아래 `curl`을 실행합니다. |
+| HA 장애 테스트용 부하 | `./solarsim -mode rate -wire-mb-s 20 -events-per-batch 5000 -warmup 15s -duration 45s -targets '<ingest-a1-url>,<ingest-a2-url>'` |
+| HA/DR 전환 훈련 | `./solarsim -mode fleet -csv testdata/fleet_test.csv -targets '<ingest-a1-url>,<ingest-a2-url>' -fallback-targets '<ingest-b-url>' -listen '<site-a-listen-address>:8080,<site-b-listen-address>:8080' -state-file ./fleet-state.json` |
 
-# 1) Fixed wire rate benchmark (e.g. 40 MB/s total = 20 per target; supports 20~80+ MB/s)
-./solarsim -mode rate -wire-mb-s 20 -events-per-batch 5000 -warmup 15s -duration 45s \
-  -targets http://10.11.20.2:31801,http://10.11.30.2:31802
+부하 테스트는 대상 2개에 각각 20 MB/s를 요청하므로 목표 합계는 40 MB/s입니다. `-wire-mb-s 40`으로 다시 실행하면 대상당 40 MB/s, 합계 80 MB/s가 목표입니다. 실제 전송량은 결과 JSON에서 확인합니다.
 
-# 2) Plant fleet mode (e.g. 5,000 inverters every 1s)
-./solarsim -mode plant -plants 5000 -interval 1s -duration 60s \
-  -targets http://10.11.20.2:31801,http://10.11.30.2:31802
-```
+### 출력 제한 명령
 
-## Fleet mode
-
-`-mode fleet` sends telemetry for a fixed set of plants with the current time and obeys curtailment commands from the dispatcher.
-
-```
-solarsim -mode fleet -csv testdata/fleet_test.csv \
-  -targets http://<ingest-a1>:31801,http://<ingest-a2>:31802 \
-  -plant-ids plant-test-01,plant-test-02,plant-test-03 \
-  -listen :8080 -interval 5s
-```
-
-Flags: `-plant-ids` (default `plant-test-01,plant-test-02,plant-test-03`), `-listen` (default `:8080`), `-commands` (default `true`; `false` disables `/v1/commands`), `-interval` (default `5s` in fleet mode), `-csv` (rows per plant index, base power in kW), `-targets` (required). `-dry-run` is not supported with `-mode fleet`.
-
-Command endpoint `POST /v1/commands` (same contract as the in-cluster plantsim):
-
-- `200 {"status":"acked"}`: accepted; the plant's reported power drops by `reduction_kw` until `valid_until` (never below 0).
-- `409 {"status":"stale_epoch"}`: `epoch` is lower than the highest epoch seen for that asset; output is unchanged.
-- `400 {"status":"invalid_body"}`: malformed JSON, missing fields, negative epoch, zero `valid_until`, or a `reduction_kw` that is not a finite non-negative number.
-- A repeated `command_id` returns its first result.
-
-Metrics: `GET /metrics` exposes `jammy_plantsim_commands_total{result="acked"|"stale_epoch"|"error"}`. Health: `GET /livez`.
-
-## Fleet install (systemd user unit)
-
-Build from the repository root for Linux amd64:
+`<fleet-url>`, `<command-id>`, `<instruction-id>`, `<plant-id>`를 바꿉니다. `epoch`는 현재 dispatch epoch를 사용합니다. Linux에서 아래 명령은 5분 뒤 만료되는 2.500 kW 출력 제한을 전송합니다.
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o solarsim .
+valid_until=$(date -u -d '+5 minutes' +%Y-%m-%dT%H:%M:%SZ)
+curl -i -X POST '<fleet-url>/v1/commands' \
+  -H 'Content-Type: application/json' \
+  -d '{"command_id":"<command-id>","instruction_id":"<instruction-id>","asset_id":"<plant-id>","reduction_kw":"2.500","generation":1,"epoch":5,"valid_until":"'"$valid_until"'"}'
 ```
 
-On the destination host, install the binary and fleet CSV under
-`/home/<user>/solarsim` as the service account. Run these commands from the
-repository root with the compiled binary available. If replacing an existing
-installation, save the current unit, binary, and CSV first.
+- `200 acked`이면 만료 시각까지 출력 제한을 반영합니다. 제한을 합산하며 출력의 하한은 0 kW입니다.
+- `409 stale_epoch`이면 해당 발전소에 기록된 값보다 낮은 `epoch`입니다.
+- `400 invalid_body`이면 JSON과 필수 필드를 확인합니다. `reduction_kw`는 0 이상의 유한한 수를 담은 문자열입니다.
+- 최근 명령 결과 최대 10,000건을 보관합니다. 보관 중인 `command_id`를 다시 보내면 첫 결과를 반환합니다.
+- `-state-file`을 지정하면 명령 결과, 발전소별 최고 epoch, 활성 출력 제한을 재시작 후 복원합니다. 파일 저장에 실패한 새 명령은 `500 error`를 반환하며 같은 ID로 재시도할 수 있습니다.
+
+### HA/DR 전환 확인
+
+1. 기본 대상 중 하나를 중단합니다. 다른 대상이 HTTP 202를 반환하면 `primary`를 유지합니다.
+2. 기본 대상을 모두 중단합니다. 모든 기본 대상의 전송이 실패한 틱이 기본 3회 연속이면 다음 틱부터 `fallback`으로 보냅니다. 틱에 전송이 겹치면 해당 대상은 `skipped`로 기록하고 진행 중인 시도의 결과로 그 틱을 평가합니다.
+3. 기본 대상을 복구합니다. 기본 15초마다 기본 대상에도 배치를 보냅니다. 연속 두 probe 틱에서 각각 기본 대상 하나 이상이 HTTP 202를 반환하면 `primary`로 돌아옵니다.
+
+`-send-timeout` 기본값은 `3s`, `-failover-after`는 `3`, `-probe-interval`은 `15s`입니다. `-fallback-targets`를 비워 두면 자동 전환이 꺼집니다.
+
+## 설정과 설치
+
+모든 플래그는 `SOLARSIM_<FLAG_UPPER_SNAKE>` 환경 변수로 설정할 수 있습니다. 예를 들어 `-send-timeout`은 `SOLARSIM_SEND_TIMEOUT`입니다. 명령줄 플래그가 환경 변수보다 우선합니다.
+
+Fleet 기본 주기는 `5s`, 기본 listen은 `:8080`입니다. `-plant-ids` 기본값은 `plant-test-01,plant-test-02,plant-test-03`입니다. CSV 인버터 인덱스와 발전소 ID 순서를 맞춥니다.
+
+Linux 호스트에서 서비스 계정으로 실행합니다.
 
 ```bash
-install -D -m 0755 solarsim "$HOME/solarsim/solarsim"
-install -D -m 0644 testdata/fleet_test.csv "$HOME/solarsim/fleet_test.csv"
-install -D -m 0644 deploy/systemd/solarsim-fleet.service \
-  "$HOME/.config/systemd/user/solarsim-fleet.service"
-```
-
-If an administrator provides a shared bundle under `/srv/jammy-solarsim`, use
-its `solarsim` and `fleet_test.csv` as the source paths in the first two
-commands. The service still runs the copies in the service account's home.
-
-Edit the installed unit and replace `<INGEST_A1_URL>` and `<INGEST_A2_URL>`
-with the two ingest base URLs, including scheme and port. Replace
-`<LISTEN_ADDR>` with the interface address reachable by the dispatcher.
-
-```bash
-sudo loginctl enable-linger "$USER"
+make dist
+deploy/install.sh
+# Edit ~/.config/solarsim/fleet.env
 systemctl --user daemon-reload
 systemctl --user enable --now solarsim-fleet.service
 systemctl --user status solarsim-fleet.service
 ```
 
-Set `METRICS_HOST` to the actual listen address before checking the counters.
-For a wildcard bind, use an address of the host that the listener accepts.
+설치기는 기존 env를 유지합니다. 설치 파일은 출력된 타임스탬프 백업 디렉터리에 보관합니다. 복원하려면 서비스를 중지하고 `deploy/install.sh --revert '<backup-dir>'`를 실행한 뒤 `systemctl --user daemon-reload`를 실행합니다. 첫 설치를 되돌릴 때는 중지 전에 `systemctl --user disable solarsim-fleet.service`를 실행합니다. 이전 서비스를 복원했다면 필요에 따라 다시 시작합니다. 명령 상태 파일은 설치와 복원 과정에서 유지됩니다.
 
-```bash
-curl -fsS "http://${METRICS_HOST}:8080/metrics" | grep '^jammy_plantsim_commands_total{'
-```
+로그아웃 후에도 서비스가 필요하면 관리자에게 `sudo loginctl enable-linger "$USER"`를 요청합니다.
 
-The endpoint reports `acked`, `stale_epoch`, and `error` counters. The
-`acked` counter should increase when the simulator accepts a new command.
+## 상태와 문제 해결
 
-To revert a new installation:
+| 확인 항목 | 조치 |
+| --- | --- |
+| `GET /livez` | 프로세스가 HTTP 요청에 응답하는지 확인합니다. |
+| `GET /readyz`가 503 | 현재 시각 기준으로 최근 `3 × interval` 동안 어느 대상에서도 202를 받지 못했습니다. 대상 주소와 연결 상태를 확인하고 `/metrics`에서 `rejected`, `error`, `skipped`를 봅니다. |
+| `stale_epoch` | `GET /v1/state`에서 발전소별 `max_epoch`를 확인하고 현재 dispatch epoch를 사용합니다. |
+| Port in use | `ss -ltnp`로 포트를 확인합니다. `-listen` 또는 `SOLARSIM_LISTEN`의 주소 중 하나라도 바인드에 실패하면 시작에 실패합니다. |
+| `GET /v1/state` | 발전소 ID, 현재 대상 세트, 최고 epoch, 만료 전 출력 제한을 확인합니다. |
 
-```bash
-systemctl --user disable --now solarsim-fleet.service
-rm "$HOME/.config/systemd/user/solarsim-fleet.service"
-systemctl --user daemon-reload
-```
+### `GET /metrics`
 
-Remove the home-directory binary and CSV if they were created for this
-installation. If replacing an existing installation, restore the saved files
-before reloading and restore the previous enablement and running state.
-Disable linger with `sudo loginctl disable-linger "$USER"` only if this
-installation enabled it and the account has no other services that need it.
+- `jammy_solarsim_send_total{target,result}`은 `accepted`, `rejected`, `error`, `skipped`를 집계합니다.
+- `jammy_solarsim_last_success_timestamp_seconds{target}`는 마지막 202 응답 시각을 Unix 초로 표시합니다. 성공 이력이 없으면 0입니다.
+- `jammy_solarsim_active_set{set}`은 활성 세트 `primary` 또는 `fallback`에 1을 표시합니다.
+- `jammy_plantsim_commands_total{result}`는 `acked`, `stale_epoch`, `error`를 집계합니다.
+
+`target` 라벨에는 URL의 host와 명시된 포트만 포함합니다.
