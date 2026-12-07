@@ -268,18 +268,26 @@ func (e *batchEncoder) nextBatch(events int, now time.Time) (batchID string, raw
 	return batchID, len(raw), wire, nil
 }
 
-func sendBatch(ctx context.Context, client *http.Client, baseURL, batchID, compress string, rawLen int, wire []byte) sample {
-	started := time.Now()
-	s := sample{rawBytes: rawLen, wireBytes: len(wire)}
+func newBatchRequest(ctx context.Context, baseURL, compress string, wire []byte) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/batches", bytes.NewReader(wire))
 	if err != nil {
-		s.durationMS = float64(time.Since(started)) / float64(time.Millisecond)
-		return s
+		return nil, err
 	}
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	if compress == "zstd" {
 		req.Header.Set("Content-Encoding", "zstd")
+	}
+	return req, nil
+}
+
+func sendBatch(ctx context.Context, client *http.Client, baseURL, batchID, compress string, rawLen int, wire []byte) sample {
+	started := time.Now()
+	s := sample{rawBytes: rawLen, wireBytes: len(wire)}
+	req, err := newBatchRequest(ctx, baseURL, compress, wire)
+	if err != nil {
+		s.durationMS = float64(time.Since(started)) / float64(time.Millisecond)
+		return s
 	}
 	resp, err := client.Do(req)
 	s.durationMS = float64(time.Since(started)) / float64(time.Millisecond)

@@ -606,3 +606,76 @@ func TestFleetRestartRequiresDirectorySync(t *testing.T) {
 		t.Fatalf("new command after recovery: %d", code)
 	}
 }
+
+func TestFleetIncompleteAcceptedResponseTriggersFailover(t *testing.T) {
+	for _, name := range []string{"stalled_body", "truncated_body"} {
+		t.Run(name, func(t *testing.T) {
+			var primaryRequests atomic.Int32
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				primaryRequests.Add(1)
+				w.Header().Set("Content-Length", "2")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte("x"))
+				w.(http.Flusher).Flush()
+				if name == "stalled_body" {
+					<-r.Context().Done()
+				}
+			}))
+			defer primary.Close()
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer peer.Close()
+			fallbackRequests := make(chan int32, 1)
+			fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				select {
+				case fallbackRequests <- primaryRequests.Load():
+				default:
+				}
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer fallback.Close()
+
+			cfg := fleetConfig{
+				ids: testIDs, targets: []string{primary.URL, peer.URL}, fallback: []string{fallback.URL},
+				listen: "127.0.0.1:0", interval: 150 * time.Millisecond, probeInterval: time.Hour,
+				sendTimeout: 100 * time.Millisecond, failoverAfter: 2,
+			}
+			readings := testReadings(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- runFleet(ctx, cfg, readings) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			select {
+			case got := <-fallbackRequests:
+				if got != 2 {
+					t.Fatalf("fallback began after %d primary requests, want 2", got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("incomplete 202 responses and peer 503s did not trigger fallback")
+			}
+		})
+	}
+}
+
+func TestFleetPendingResultExpiresBeforeFirstRetry(t *testing.T) {
+	c := newClock()
+	f := newFleet(testIDs, c.now)
+	f.loadState(filepath.Join(t.TempDir(), "state"))
+	f.syncStateDir = func(string) error { return os.ErrPermission }
+	validUntil := c.now().Add(time.Minute)
+	if code, body := post(t, f, cmd("id", testIDs[0], 4, "2", validUntil)); code != http.StatusInternalServerError {
+		t.Fatalf("pending sync got %d %s, want 500", code, body)
+	}
+
+	c.add(time.Hour + time.Minute)
+	f.syncStateDir = syncCommandStateDir
+	if code, body := post(t, f, cmd("id", testIDs[0], 3, "1", c.now().Add(time.Minute))); code != http.StatusConflict {
+		t.Fatalf("expired ID with stale epoch got %d %s, want 409", code, body)
+	}
+}

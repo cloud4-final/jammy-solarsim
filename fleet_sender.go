@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -12,6 +13,22 @@ import (
 	"sync"
 	"time"
 )
+
+func sendFleetBatch(ctx context.Context, client *http.Client, target string, wire []byte) int {
+	req, err := newBatchRequest(ctx, target, "none", wire)
+	if err != nil {
+		return 0
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil || ctx.Err() != nil {
+		return 0
+	}
+	return resp.StatusCode
+}
 
 var sendResults = []string{"accepted", "rejected", "error", "skipped"}
 

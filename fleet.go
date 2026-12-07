@@ -115,7 +115,7 @@ func (f *fleet) handleCommand(w http.ResponseWriter, r *http.Request) {
 		cached = confirmed
 	}
 	res := cached.cmdResult
-	if confirmed.ID != c.CommandID && !cached.ReplayUntil.After(f.now()) {
+	if !cached.ReplayUntil.After(f.now()) {
 		if *c.Epoch < f.maxEpoch[c.AssetID] {
 			res = cmdResult{http.StatusConflict, "stale_epoch"}
 		} else {
@@ -304,7 +304,7 @@ func runFleet(ctx context.Context, cfg fleetConfig, readings []reading) error {
 			return err
 		}
 		dispatch(sendCtx, func(ctx context.Context, target string) int {
-			return sendBatch(ctx, client, target, batch.BatchId, "none", len(raw), raw).status
+			return sendFleetBatch(ctx, client, target, raw)
 		})
 		return nil
 	}
