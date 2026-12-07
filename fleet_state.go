@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -14,6 +15,8 @@ const (
 	commandResultLimit = 100000
 	commandReplayGrace = time.Hour
 )
+
+var errCommandCapacity = errors.New("command result capacity reached")
 
 type storedResult struct {
 	ID          string    `json:"command_id"`
@@ -81,11 +84,6 @@ func (f *fleet) restoreState(state commandState) {
 			f.resultOrder = append(f.resultOrder, result.ID)
 		}
 	}
-	kept := f.capResults(f.resultOrder, 0)
-	for _, id := range f.resultOrder[:len(f.resultOrder)-len(kept)] {
-		delete(f.results, id)
-	}
-	f.resultOrder = kept
 }
 
 func (s commandState) valid() bool {
@@ -129,8 +127,16 @@ func activeCurtailments(all map[string][]curtailment, now time.Time) map[string]
 // recordCommand is called with the fleet lock held. Commit the file before
 // acknowledging the command or changing the live state.
 func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error {
-	epochs := f.maxEpoch
 	now := f.now()
+	f.pruneResults(now)
+	if len(f.results) >= commandResultLimit {
+		if !f.resultLimitWarned {
+			log.Printf("WARN fleet command result capacity of %d reached; refusing new command IDs", commandResultLimit)
+			f.resultLimitWarned = true
+		}
+		return errCommandCapacity
+	}
+	epochs := f.maxEpoch
 	active := activeCurtailments(f.curtail, now)
 	if res.Code == http.StatusOK {
 		epochs = make(map[string]int64, len(f.maxEpoch)+1)
@@ -142,17 +148,15 @@ func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error
 			active[c.AssetID] = append(active[c.AssetID], curtailment{kw, c.ValidUntil})
 		}
 	}
-	f.pruneResults(now)
 	result := storedResult{ID: c.CommandID, ReplayUntil: c.ValidUntil.Add(commandReplayGrace), cmdResult: res}
 	retain := result.ReplayUntil.After(now)
 	extra := 0
 	if retain {
 		extra = 1
 	}
-	order := f.capResults(f.resultOrder, extra)
 	if f.stateFile != "" {
-		state := commandState{Version: 1, MaxEpoch: epochs, Curtailments: active, Results: make([]storedResult, 0, len(order)+extra)}
-		for _, id := range order {
+		state := commandState{Version: 1, MaxEpoch: epochs, Curtailments: active, Results: make([]storedResult, 0, len(f.resultOrder)+extra)}
+		for _, id := range f.resultOrder {
 			state.Results = append(state.Results, f.results[id])
 		}
 		if retain {
@@ -166,10 +170,6 @@ func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error
 			return fmt.Errorf("sync state directory: %w", err)
 		}
 	}
-	for _, id := range f.resultOrder[:len(f.resultOrder)-len(order)] {
-		delete(f.results, id)
-	}
-	f.resultOrder = order
 	if retain {
 		f.resultOrder = append(f.resultOrder, c.CommandID)
 		f.results[c.CommandID] = result
@@ -189,17 +189,6 @@ func (f *fleet) pruneResults(now time.Time) {
 	}
 	clear(f.resultOrder[len(kept):])
 	f.resultOrder = kept
-}
-
-func (f *fleet) capResults(order []string, extra int) []string {
-	if overflow := len(order) + extra - commandResultLimit; overflow > 0 {
-		if !f.resultLimitWarned {
-			log.Printf("WARN fleet command result safety cap of %d reached; evicting oldest results", commandResultLimit)
-			f.resultLimitWarned = true
-		}
-		return order[overflow:]
-	}
-	return order
 }
 
 // confirmPendingState confirms durability of the existing file before serving

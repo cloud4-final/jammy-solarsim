@@ -121,11 +121,17 @@ func (f *fleet) handleCommand(w http.ResponseWriter, r *http.Request) {
 		} else {
 			res = cmdResult{http.StatusOK, "acked"}
 		}
-		if err := f.recordCommand(c, kw, res); err != nil {
+		switch err := f.recordCommand(c, kw, res); err {
+		case nil:
+			f.counts[res.Status]++
+		case errCommandCapacity:
+			f.counts["error"]++
+			res = cmdResult{http.StatusInternalServerError, "capacity"}
+		default:
 			log.Printf("fleet state save failed: %v", err)
+			f.counts["error"]++
 			res = cmdResult{http.StatusInternalServerError, "error"}
 		}
-		f.counts[res.Status]++
 	}
 	f.mu.Unlock()
 	writeStatus(w, res.Code, res.Status)

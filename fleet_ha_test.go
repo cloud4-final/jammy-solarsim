@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -198,30 +201,54 @@ func TestFleetCommandStateWriteFailureCanRetry(t *testing.T) {
 	}
 }
 
-func TestFleetCommandStateDropsOldestResult(t *testing.T) {
+func TestFleetCommandStateProtectsUnexpiredResultsAtCapacity(t *testing.T) {
 	c := newClock()
 	path := filepath.Join(t.TempDir(), "state.json")
 	f := newFleet(testIDs, c.now)
 	f.loadState(path)
 	until := c.now().Add(time.Minute)
-	if code, _ := post(t, f, cmd("old", testIDs[0], 1, "1", until)); code != 200 {
+	old := cmd("old", testIDs[0], 1, "2", until)
+	if code, _ := post(t, f, old); code != 200 {
 		t.Fatal(code)
 	}
-	for i := 1; i < commandResultLimit; i++ {
+	for i := 1; i < commandResultLimit-1; i++ {
 		id := strconv.Itoa(i)
 		f.resultOrder = append(f.resultOrder, id)
 		f.results[id] = storedResult{ID: id, ReplayUntil: until.Add(time.Hour), cmdResult: cmdResult{200, "acked"}}
 	}
-	if code, _ := post(t, f, cmd("new", testIDs[0], 2, "1", until)); code != 200 {
+	if code, _ := post(t, f, cmd("last-slot", testIDs[1], 2, "1", until)); code != 200 {
 		t.Fatal(code)
 	}
+
 	f = newFleet(testIDs, c.now)
 	f.loadState(path)
-	if len(f.results) != commandResultLimit {
-		t.Fatal(len(f.results))
+	var logs bytes.Buffer
+	originalLog := log.Writer()
+	log.SetOutput(io.MultiWriter(originalLog, &logs))
+	defer log.SetOutput(originalLog)
+	for _, id := range []string{"new", "another-new"} {
+		if code, status := post(t, f, cmd(id, testIDs[0], 2, "1", until)); code != 500 || status != `{"status":"capacity"}` {
+			t.Fatalf("new ID at capacity: %d %s", code, status)
+		}
 	}
-	if code, _ := post(t, f, cmd("old", testIDs[0], 1, "1", until)); code != 409 {
-		t.Fatal(code)
+	if len(f.results) != commandResultLimit || strings.Count(logs.String(), "WARN") != 1 {
+		t.Fatalf("results=%d, logs=%s", len(f.results), logs.String())
+	}
+	for _, epoch := range []int{1, 0} {
+		if code, status := post(t, f, cmd("old", testIDs[0], epoch, "2", until)); code != 200 || status != `{"status":"acked"}` {
+			t.Fatalf("protected result at capacity: %d %s", code, status)
+		}
+	}
+	if got := f.powerKW(testIDs[0], 12); got != 10 {
+		t.Fatalf("capacity rejection or replay changed power: %v kW", got)
+	}
+
+	c.add(time.Minute + time.Hour)
+	if code, status := post(t, f, cmd("new", testIDs[0], 2, "1", c.now().Add(time.Minute))); code != 200 || status != `{"status":"acked"}` {
+		t.Fatalf("new ID after expiry: %d %s", code, status)
+	}
+	if len(f.results) != 1 {
+		t.Fatalf("expired results retained: %d results", len(f.results))
 	}
 }
 
