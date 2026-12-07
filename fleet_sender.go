@@ -21,8 +21,9 @@ type targetStats struct {
 }
 
 type sendRound struct {
-	pending  int
-	accepted bool
+	pending      int
+	accepted     bool
+	allAttempted bool
 }
 
 type fleetSender struct {
@@ -89,7 +90,7 @@ func (s *fleetSender) probe(ctx context.Context, send func(context.Context, stri
 }
 
 func (s *fleetSender) startRound(ctx context.Context, send func(context.Context, string) int) {
-	round := &sendRound{}
+	round := &sendRound{allAttempted: true}
 	s.dispatch(ctx, s.cfg.targets, round, send)
 	if round.pending > 0 {
 		s.rounds = append(s.rounds, round)
@@ -103,6 +104,9 @@ func (s *fleetSender) dispatch(ctx context.Context, targets []string, round *sen
 		metrics := s.stats[s.hosts[target]]
 		if s.inflight[target] {
 			metrics.counts["skipped"]++
+			if round != nil {
+				round.allAttempted = false
+			}
 			continue
 		}
 		if round != nil {
@@ -149,7 +153,7 @@ func (s *fleetSender) evaluateRounds() {
 		if s.active == "primary" {
 			if round.accepted {
 				s.streak = 0
-			} else {
+			} else if round.allAttempted {
 				s.streak++
 				if s.streak >= s.cfg.failoverAfter {
 					next = "fallback"

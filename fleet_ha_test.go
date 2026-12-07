@@ -442,3 +442,49 @@ func TestFleetReplayWindowSurvivesWritesAndRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestFleetPartialFailureDoesNotTriggerFailover(t *testing.T) {
+	s := newFleetSender(fleetConfig{targets: []string{"http://healthy", "http://failed"}, fallback: []string{"http://backup"}, sendTimeout: 5 * time.Second, failoverAfter: 2}, time.Now)
+	release := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); s.work.Wait() }()
+	failed := make(chan struct{}, 3)
+	send := func(ctx context.Context, target string) int {
+		if target == "http://healthy" {
+			select {
+			case <-release:
+				return 202
+			case <-ctx.Done():
+				return 0
+			}
+		}
+		failed <- struct{}{}
+		return 503
+	}
+	for range 3 {
+		s.tick(ctx, send)
+		select {
+		case <-failed:
+		case <-time.After(time.Second):
+			t.Fatal("failed target did not send")
+		}
+		deadline := time.Now().Add(time.Second)
+		for {
+			s.mu.Lock()
+			busy := s.inflight["http://failed"]
+			s.mu.Unlock()
+			if !busy {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("failed target did not complete")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	release <- struct{}{}
+	s.work.Wait()
+	if s.activeSet() != "primary" {
+		t.Fatalf("healthy target returned 202 with no failed attempts but set=%s", s.activeSet())
+	}
+}
