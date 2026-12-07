@@ -29,31 +29,39 @@ type commandRequest struct {
 }
 
 type cmdResult struct {
-	code   int
-	status string
+	Code   int    `json:"code"`
+	Status string `json:"status"`
 }
 
 type curtailment struct {
-	kw    float64
-	until time.Time
+	KW    float64   `json:"reduction_kw"`
+	Until time.Time `json:"valid_until"`
 }
 
 type fleet struct {
-	mu       sync.Mutex
-	now      func() time.Time
-	ids      []string
-	maxEpoch map[string]int64
-	results  map[string]cmdResult
-	curtail  map[string][]curtailment
-	counts   map[string]int64
+	mu          sync.Mutex
+	now         func() time.Time
+	ids         []string
+	maxEpoch    map[string]int64
+	results     map[string]cmdResult
+	curtail     map[string][]curtailment
+	counts      map[string]int64
+	sender      *fleetSender
+	stateFile   string
+	resultOrder []string
 }
 
 type fleetConfig struct {
-	ids      []string
-	targets  []string
-	listen   string
-	interval time.Duration
-	commands bool
+	ids           []string
+	targets       []string
+	listen        string
+	interval      time.Duration
+	commands      bool
+	fallback      []string
+	sendTimeout   time.Duration
+	failoverAfter int
+	probeInterval time.Duration
+	stateFile     string
 }
 
 var resultNames = []string{"acked", "stale_epoch", "error"}
@@ -97,14 +105,15 @@ func (f *fleet) handleCommand(w http.ResponseWriter, r *http.Request) {
 			res = cmdResult{http.StatusConflict, "stale_epoch"}
 		} else {
 			res = cmdResult{http.StatusOK, "acked"}
-			f.maxEpoch[c.AssetID] = *c.Epoch
-			f.curtail[c.AssetID] = append(f.curtail[c.AssetID], curtailment{kw, c.ValidUntil})
 		}
-		f.results[c.CommandID] = res
-		f.counts[res.status]++
+		if err := f.recordCommand(c, kw, res); err != nil {
+			log.Printf("fleet state save failed: %v", err)
+			res = cmdResult{http.StatusInternalServerError, "error"}
+		}
+		f.counts[res.Status]++
 	}
 	f.mu.Unlock()
-	writeStatus(w, res.code, res.status)
+	writeStatus(w, res.Code, res.Status)
 }
 
 func (f *fleet) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -115,24 +124,24 @@ func (f *fleet) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	for _, n := range resultNames {
 		fmt.Fprintf(&b, "jammy_plantsim_commands_total{result=%q} %d\n", n, f.counts[n])
 	}
+	if f.sender != nil {
+		f.sender.writeMetrics(&b)
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	_, _ = io.WriteString(w, b.String())
 }
 
-// powerKW sums the reductions whose until is after now, drops the others, and clamps at 0.
+// powerKW sums active reductions and clamps at 0.
 func (f *fleet) powerKW(id string, baseKW float64) float64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := f.now()
 	var sum float64
-	kept := f.curtail[id][:0]
 	for _, c := range f.curtail[id] {
-		if c.until.After(now) {
-			sum += c.kw
-			kept = append(kept, c)
+		if c.Until.After(now) {
+			sum += c.KW
 		}
 	}
-	f.curtail[id] = kept
 	return math.Max(baseKW-sum, 0)
 }
 
@@ -142,6 +151,14 @@ func newFleetMux(f *fleet, commands bool) *http.ServeMux {
 		mux.HandleFunc("POST /v1/commands", f.handleCommand)
 	}
 	mux.HandleFunc("GET /metrics", f.handleMetrics)
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if f.sender == nil || !f.sender.ready() {
+			http.Error(w, "no recent ingest acceptance", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, "ok\n")
+	})
+	mux.HandleFunc("GET /v1/state", f.handleState)
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok\n") })
 	return mux
 }
@@ -190,21 +207,58 @@ func buildFleetBatch(f *fleet, readings []reading, ids []string, nonce string, s
 	return eb, nil
 }
 
+func listenFleet(raw string) ([]net.Listener, error) {
+	var listeners []net.Listener
+	for _, address := range strings.Split(raw, ",") {
+		address = strings.TrimSpace(address)
+		var ln net.Listener
+		var err error
+		if address == "" {
+			err = fmt.Errorf("empty -listen address")
+		} else {
+			ln, err = net.Listen("tcp", address)
+		}
+		if err != nil {
+			for _, opened := range listeners {
+				_ = opened.Close()
+			}
+			return nil, err
+		}
+		listeners = append(listeners, ln)
+	}
+	return listeners, nil
+}
+
 func runFleet(ctx context.Context, cfg fleetConfig, readings []reading) error {
 	f := newFleet(cfg.ids, time.Now)
-	ln, err := net.Listen("tcp", cfg.listen)
+	f.loadState(cfg.stateFile)
+	f.sender = newFleetSender(cfg, f.now)
+	listeners, err := listenFleet(cfg.listen)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{Handler: newFleetMux(f, cfg.commands), ReadHeaderTimeout: 5 * time.Second}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(ln) }()
+	serveErr := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func() { serveErr <- srv.Serve(ln) }()
+	}
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
 	defer func() {
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	sendCtx, cancelSends := context.WithCancel(ctx)
+	defer func() {
+		cancelSends()
+		f.sender.work.Wait()
+		client.CloseIdleConnections()
+	}()
 	nonce := randHex(4)
 	var seq uint64
 	tick := time.NewTicker(cfg.interval)
@@ -219,12 +273,9 @@ func runFleet(ctx context.Context, cfg fleetConfig, readings []reading) error {
 		if err != nil {
 			return err
 		}
-		for _, target := range cfg.targets {
-			s := sendBatch(ctx, client, target, batch.BatchId, "none", len(raw), raw)
-			if s.status != http.StatusAccepted {
-				log.Printf("fleet send %s batch=%s status=%d", target, batch.BatchId, s.status)
-			}
-		}
+		f.sender.tick(sendCtx, func(ctx context.Context, target string) int {
+			return sendBatch(ctx, client, target, batch.BatchId, "none", len(raw), raw).status
+		})
 		select {
 		case <-ctx.Done():
 			return nil

@@ -599,12 +599,33 @@ func parseTargets(raw string) ([]string, error) {
 		addr := strings.TrimRight(strings.TrimSpace(item), "/")
 		u, err := url.Parse(addr)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || seen[addr] {
-			return nil, fmt.Errorf("invalid target URL %q", item)
+			return nil, fmt.Errorf("invalid or duplicate target URL at position %d", len(out)+1)
 		}
 		seen[addr] = true
 		out = append(out, addr)
 	}
 	return out, nil
+}
+
+func parseEnvFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	explicit := map[string]bool{}
+	fs.Visit(func(fl *flag.Flag) { explicit[fl.Name] = true })
+	var envErr error
+	fs.VisitAll(func(fl *flag.Flag) {
+		if explicit[fl.Name] || envErr != nil {
+			return
+		}
+		key := "SOLARSIM_" + strings.ToUpper(strings.ReplaceAll(fl.Name, "-", "_"))
+		if value, ok := os.LookupEnv(key); ok {
+			if err := fs.Set(fl.Name, value); err != nil {
+				envErr = fmt.Errorf("invalid value for %s", key)
+			}
+		}
+	})
+	return envErr
 }
 
 func main() {
@@ -626,12 +647,19 @@ func main() {
 	flag.IntVar(&cfg.maxInFlight, "max-in-flight", 64, "max concurrent requests per target")
 	flag.BoolVar(&cfg.dryRun, "dry-run", false, "generate batches locally and print zstd compression stats without HTTP")
 	flag.IntVar(&cfg.dryRunBatches, "dry-run-batches", 50, "number of batches for -dry-run")
-	var plantIDsRaw, listen string
-	var commands bool
+	var plantIDsRaw, fallbackCSV string
+	var fleetCfg fleetConfig
 	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")
-	flag.StringVar(&listen, "listen", ":8080", "command/metrics listen address (fleet mode)")
-	flag.BoolVar(&commands, "commands", true, "serve POST /v1/commands (fleet mode)")
-	flag.Parse()
+	flag.StringVar(&fleetCfg.listen, "listen", ":8080", "comma-separated command/metrics listen addresses (fleet mode)")
+	flag.BoolVar(&fleetCfg.commands, "commands", true, "serve POST /v1/commands (fleet mode)")
+	flag.StringVar(&fallbackCSV, "fallback-targets", "", "comma-separated fallback ingest base URLs (fleet mode)")
+	flag.DurationVar(&fleetCfg.sendTimeout, "send-timeout", 3*time.Second, "per-target request timeout (fleet mode)")
+	flag.IntVar(&fleetCfg.failoverAfter, "failover-after", 3, "consecutive failed primary ticks before failover")
+	flag.DurationVar(&fleetCfg.probeInterval, "probe-interval", 15*time.Second, "primary probe interval while on fallback")
+	flag.StringVar(&fleetCfg.stateFile, "state-file", "", "persistent command state path (fleet mode)")
+	if err := parseEnvFlags(flag.CommandLine, os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
 	intervalSet := false
 	flag.Visit(func(fl *flag.Flag) {
 		if fl.Name == "interval" {
@@ -674,8 +702,15 @@ func main() {
 			cfg.interval = 5 * time.Second
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err = runFleet(ctx, fleetConfig{ids: ids, targets: cfg.targets, listen: listen,
-			interval: cfg.interval, commands: commands}, readings)
+		fleetCfg.fallback, err = parseTargets(fallbackCSV)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if cfg.interval <= 0 || cfg.interval > time.Duration(math.MaxInt64/3) || fleetCfg.sendTimeout <= 0 || fleetCfg.failoverAfter < 1 || fleetCfg.probeInterval <= 0 {
+			log.Fatal("fleet requires positive -interval, -send-timeout, -failover-after and -probe-interval")
+		}
+		fleetCfg.ids, fleetCfg.targets, fleetCfg.interval = ids, cfg.targets, cfg.interval
+		err = runFleet(ctx, fleetCfg, readings)
 		stop()
 		if err != nil {
 			log.Fatal(err)
