@@ -210,7 +210,7 @@ func TestFleetCommandStateDropsOldestResult(t *testing.T) {
 	for i := 1; i < commandResultLimit; i++ {
 		id := strconv.Itoa(i)
 		f.resultOrder = append(f.resultOrder, id)
-		f.results[id] = cmdResult{200, "acked"}
+		f.results[id] = storedResult{ID: id, ReplayUntil: until.Add(time.Hour), cmdResult: cmdResult{200, "acked"}}
 	}
 	if code, _ := post(t, f, cmd("new", testIDs[0], 2, "1", until)); code != 200 {
 		t.Fatal(code)
@@ -390,5 +390,55 @@ func TestFleetCommandDirectorySyncCanRetry(t *testing.T) {
 	f.loadState(path)
 	if got := f.powerKW(testIDs[0], 12); got != 5 {
 		t.Fatalf("restored power: %v", got)
+	}
+}
+
+func TestFleetReplayWindowSurvivesWritesAndRestart(t *testing.T) {
+	for _, pruneOnLoad := range []bool{false, true} {
+		t.Run("prune_on_load="+strconv.FormatBool(pruneOnLoad), func(t *testing.T) {
+			c := newClock()
+			path := filepath.Join(t.TempDir(), "fleet.json")
+			f := newFleet(testIDs, c.now)
+			f.loadState(path)
+			until := c.now().Add(time.Minute)
+			assertPost := func(body string, want int, status string) {
+				t.Helper()
+				if code, got := post(t, f, body); code != want || got != status {
+					t.Fatalf("got %d %s, want %d %s", code, got, want, status)
+				}
+			}
+			original := cmd("old", testIDs[0], 1, "2", until)
+			assertPost(original, 200, `{"status":"acked"}`)
+			// Seed the size of the former count limit before writing a new result.
+			for i := range 9999 {
+				id := strconv.Itoa(i)
+				f.resultOrder = append(f.resultOrder, id)
+				f.results[id] = storedResult{ID: id, ReplayUntil: until.Add(time.Hour), cmdResult: cmdResult{200, "acked"}}
+			}
+			assertPost(cmd("newer", testIDs[0], 2, "1", until), 200, `{"status":"acked"}`)
+			assertPost(original, 200, `{"status":"acked"}`)
+			if got := f.powerKW(testIDs[0], 12); got != 9 {
+				t.Fatalf("active command replay reapplied reduction: %v", got)
+			}
+			c.add(time.Hour)
+			f = newFleet(testIDs, c.now)
+			f.loadState(path)
+			replay := cmd("old", testIDs[0], 1, "9", c.now().Add(time.Hour))
+			assertPost(replay, 200, `{"status":"acked"}`)
+			if got := f.powerKW(testIDs[0], 12); got != 12 {
+				t.Fatalf("replaying during the grace period changed power: %v", got)
+			}
+			c.add(time.Minute)
+			if pruneOnLoad {
+				f = newFleet(testIDs, c.now)
+				f.loadState(path)
+			} else {
+				assertPost(cmd("trigger", testIDs[1], 1, "1", c.now().Add(time.Minute)), 200, `{"status":"acked"}`)
+			}
+			if _, found := f.results["old"]; found {
+				t.Fatal("expired replay result was not pruned")
+			}
+			assertPost(replay, 409, `{"status":"stale_epoch"}`)
+		})
 	}
 }

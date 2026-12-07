@@ -39,18 +39,19 @@ type curtailment struct {
 }
 
 type fleet struct {
-	mu           sync.Mutex
-	now          func() time.Time
-	ids          []string
-	maxEpoch     map[string]int64
-	results      map[string]cmdResult
-	curtail      map[string][]curtailment
-	counts       map[string]int64
-	sender       *fleetSender
-	stateFile    string
-	syncStateDir func(string) error
-	pendingState *commandState
-	resultOrder  []string
+	mu                sync.Mutex
+	now               func() time.Time
+	ids               []string
+	maxEpoch          map[string]int64
+	results           map[string]storedResult
+	curtail           map[string][]curtailment
+	counts            map[string]int64
+	sender            *fleetSender
+	stateFile         string
+	syncStateDir      func(string) error
+	pendingState      *pendingCommandState
+	resultLimitWarned bool
+	resultOrder       []string
 }
 
 type fleetConfig struct {
@@ -71,7 +72,7 @@ var resultNames = []string{"acked", "stale_epoch", "error"}
 func newFleet(ids []string, now func() time.Time) *fleet {
 	f := &fleet{
 		now: now, ids: ids, syncStateDir: syncCommandStateDir,
-		maxEpoch: map[string]int64{}, results: map[string]cmdResult{},
+		maxEpoch: map[string]int64{}, results: map[string]storedResult{},
 		curtail: map[string][]curtailment{}, counts: map[string]int64{},
 	}
 	for _, n := range resultNames {
@@ -101,15 +102,20 @@ func (f *fleet) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	if err := f.confirmPendingState(); err != nil {
+	confirmed, err := f.confirmPendingState()
+	if err != nil {
 		log.Printf("fleet state directory sync failed: %v", err)
 		f.counts["error"]++
 		f.mu.Unlock()
 		writeStatus(w, http.StatusInternalServerError, "error")
 		return
 	}
-	res, found := f.results[c.CommandID]
-	if !found {
+	cached := f.results[c.CommandID]
+	if confirmed.ID == c.CommandID {
+		cached = confirmed
+	}
+	res := cached.cmdResult
+	if confirmed.ID != c.CommandID && !cached.ReplayUntil.After(f.now()) {
 		if *c.Epoch < f.maxEpoch[c.AssetID] {
 			res = cmdResult{http.StatusConflict, "stale_epoch"}
 		} else {
