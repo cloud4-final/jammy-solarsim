@@ -49,6 +49,8 @@ func (f *fleet) loadState(path string) {
 		return
 	}
 	f.restoreState(state)
+	// A visible file may come from a rename whose directory sync failed.
+	f.pendingState = &pendingCommandState{}
 }
 
 // Older snapshots did not include result deadlines. Retain their results
@@ -200,7 +202,7 @@ func (f *fleet) capResults(order []string, extra int) []string {
 	return order
 }
 
-// confirmPendingState retries durability of the existing rename before serving
+// confirmPendingState confirms durability of the existing file before serving
 // any cached result or accepting a new command. The fleet lock must be held.
 func (f *fleet) confirmPendingState() (storedResult, error) {
 	pending := f.pendingState
@@ -210,8 +212,10 @@ func (f *fleet) confirmPendingState() (storedResult, error) {
 	if err := f.syncStateDir(filepath.Dir(f.stateFile)); err != nil {
 		return storedResult{}, err
 	}
-	f.restoreState(pending.snapshot)
-	f.counts[pending.result.Status]++
+	if pending.result.ID != "" {
+		f.restoreState(pending.snapshot)
+		f.counts[pending.result.Status]++
+	}
 	f.pendingState = nil
 	return pending.result, nil
 }

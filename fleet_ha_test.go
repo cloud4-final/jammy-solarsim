@@ -488,3 +488,55 @@ func TestFleetPartialFailureDoesNotTriggerFailover(t *testing.T) {
 		t.Fatalf("healthy target returned 202 with no failed attempts but set=%s", s.activeSet())
 	}
 }
+
+func TestFleetRestartRequiresDirectorySync(t *testing.T) {
+	c := newClock()
+	p := filepath.Join(t.TempDir(), "state")
+	a := testIDs[0]
+	f := newFleet(testIDs, c.now)
+	f.loadState(p)
+	until := c.now().Add(time.Minute)
+	cached := cmd("cached", testIDs[1], 1, "1", until)
+	if code, _ := post(t, f, cached); code != 200 {
+		t.Fatal(code)
+	}
+	fail := true
+	calls := 0
+	syncDir := func(dir string) error {
+		calls++
+		if fail {
+			return os.ErrPermission
+		}
+		return syncCommandStateDir(dir)
+	}
+	f.syncStateDir = syncDir
+	x := cmd("x", a, 3, "2", until)
+	y := cmd("y", a, 4, "1", until)
+	if code, status := post(t, f, x); code != 500 || status != `{"status":"error"}` {
+		t.Fatalf("initial sync failure: %d %s", code, status)
+	}
+
+	f = newFleet(testIDs, c.now)
+	f.syncStateDir = syncDir
+	f.loadState(p)
+	for _, body := range []string{x, cached, y, x} {
+		if code, status := post(t, f, body); code != 500 || status != `{"status":"error"}` {
+			t.Fatalf("restart with failing directory sync: %d %s after %d sync attempts", code, status, calls)
+		}
+	}
+	if got := f.powerKW(a, 12); got != 10 {
+		t.Fatalf("loaded restriction changed while pending: %v kW", got)
+	}
+	fail = false
+	for _, body := range []string{x, cached, x} {
+		if code, status := post(t, f, body); code != 200 || status != `{"status":"acked"}` {
+			t.Fatalf("replay after directory sync: %d %s", code, status)
+		}
+	}
+	if got := f.powerKW(a, 12); got != 10 || f.counts["acked"] != 0 || calls != 6 {
+		t.Fatalf("replay changed power or recorded a new command: power=%v acked=%d sync attempts=%d", got, f.counts["acked"], calls)
+	}
+	if code, _ := post(t, f, y); code != 200 {
+		t.Fatalf("new command after recovery: %d", code)
+	}
+}
