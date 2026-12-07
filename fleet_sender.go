@@ -20,27 +20,34 @@ type targetStats struct {
 	lastSuccess time.Time
 }
 
-type sendRound struct {
-	pending      int
-	accepted     bool
-	allAttempted bool
+type probeCycle struct {
+	pending  int
+	accepted bool
 }
 
 type fleetSender struct {
-	mu       sync.Mutex
-	work     sync.WaitGroup
-	cfg      fleetConfig
-	now      func() time.Time
-	active   string
-	streak   int
-	rounds   []*sendRound
-	inflight map[string]bool
-	hosts    map[string]string
-	stats    map[string]*targetStats
+	mu                  sync.Mutex
+	work                sync.WaitGroup
+	cfg                 fleetConfig
+	now                 func() time.Time
+	active              string
+	generation          uint64
+	consecutiveFailures map[string]int
+	probeSuccesses      int
+	probes              []*probeCycle
+	inflight            map[string]bool
+	hosts               map[string]string
+	stats               map[string]*targetStats
 }
 
 func newFleetSender(cfg fleetConfig, now func() time.Time) *fleetSender {
-	s := &fleetSender{cfg: cfg, now: now, active: "primary", inflight: map[string]bool{}, hosts: map[string]string{}, stats: map[string]*targetStats{}}
+	s := &fleetSender{
+		cfg: cfg, now: now, active: "primary",
+		consecutiveFailures: map[string]int{},
+		inflight:            map[string]bool{},
+		hosts:               map[string]string{},
+		stats:               map[string]*targetStats{},
+	}
 	for _, group := range [][]string{cfg.targets, cfg.fallback} {
 		for _, target := range group {
 			u, _ := url.Parse(target) // Targets are validated during configuration.
@@ -64,7 +71,13 @@ func (s *fleetSender) tick(ctx context.Context, send func(context.Context, strin
 		if len(s.cfg.fallback) == 0 {
 			s.dispatch(ctx, s.cfg.targets, nil, send)
 		} else {
-			s.startRound(ctx, send)
+			generation := s.generation
+			s.dispatch(ctx, s.cfg.targets, func(target string, status int) {
+				// Requests can outlive a transition. Their metrics still count.
+				if generation == s.generation {
+					s.recordPrimaryResult(target, status)
+				}
+			}, send)
 		}
 		return
 	}
@@ -84,34 +97,31 @@ func validateFleetTargets(cfg fleetConfig) error {
 func (s *fleetSender) probe(ctx context.Context, send func(context.Context, string) int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.active == "fallback" {
-		s.startRound(ctx, send)
+	if s.active != "fallback" {
+		return
+	}
+
+	probe := &probeCycle{}
+	probe.pending = s.dispatch(ctx, s.cfg.targets, func(_ string, status int) {
+		probe.pending--
+		probe.accepted = probe.accepted || status == http.StatusAccepted
+		s.evaluateProbes()
+	}, send)
+	if probe.pending > 0 {
+		s.probes = append(s.probes, probe)
 	}
 }
 
-func (s *fleetSender) startRound(ctx context.Context, send func(context.Context, string) int) {
-	round := &sendRound{allAttempted: true}
-	s.dispatch(ctx, s.cfg.targets, round, send)
-	if round.pending > 0 {
-		s.rounds = append(s.rounds, round)
-	}
-	s.evaluateRounds()
-}
-
-// dispatch runs with mu held. A round counts only newly dispatched attempts.
-func (s *fleetSender) dispatch(ctx context.Context, targets []string, round *sendRound, send func(context.Context, string) int) {
+// dispatch and its completion callback run with mu held.
+func (s *fleetSender) dispatch(ctx context.Context, targets []string, complete func(string, int), send func(context.Context, string) int) int {
+	started := 0
 	for _, target := range targets {
 		metrics := s.stats[s.hosts[target]]
 		if s.inflight[target] {
 			metrics.counts["skipped"]++
-			if round != nil {
-				round.allAttempted = false
-			}
 			continue
 		}
-		if round != nil {
-			round.pending++
-		}
+		started++
 		s.inflight[target] = true
 		s.work.Add(1)
 		go func() {
@@ -131,47 +141,56 @@ func (s *fleetSender) dispatch(ctx context.Context, targets []string, round *sen
 			default:
 				metrics.counts["rejected"]++
 			}
-			if round != nil {
-				round.pending--
-				round.accepted = round.accepted || status == http.StatusAccepted
+			if complete != nil {
+				complete(target, status)
 			}
-			s.evaluateRounds()
 		}()
+	}
+	return started
+}
+
+func (s *fleetSender) recordPrimaryResult(target string, status int) {
+	if status == http.StatusAccepted {
+		s.consecutiveFailures[target] = 0
+		return
+	}
+	s.consecutiveFailures[target]++
+	for _, primary := range s.cfg.targets {
+		if s.consecutiveFailures[primary] < s.cfg.failoverAfter {
+			return
+		}
+	}
+	s.transition("fallback")
+}
+
+// Evaluate probe outcomes in dispatch order, even when requests finish out of order.
+func (s *fleetSender) evaluateProbes() {
+	for len(s.probes) > 0 {
+		probe := s.probes[0]
+		if probe.pending > 0 && !probe.accepted {
+			return
+		}
+		s.probes[0] = nil
+		s.probes = s.probes[1:]
+		if !probe.accepted {
+			s.probeSuccesses = 0
+			continue
+		}
+		s.probeSuccesses++
+		if s.probeSuccesses >= 2 {
+			s.transition("primary")
+			return
+		}
 	}
 }
 
-// Evaluate completed rounds in emission order, even when requests finish out of order.
-func (s *fleetSender) evaluateRounds() {
-	for len(s.rounds) > 0 {
-		round := s.rounds[0]
-		if round.pending > 0 && !round.accepted {
-			return
-		}
-		s.rounds[0] = nil
-		s.rounds = s.rounds[1:]
-		next := ""
-		if s.active == "primary" {
-			if round.accepted {
-				s.streak = 0
-			} else if round.allAttempted {
-				s.streak++
-				if s.streak >= s.cfg.failoverAfter {
-					next = "fallback"
-				}
-			}
-		} else if !round.accepted {
-			s.streak = 0
-		} else {
-			s.streak++
-			if s.streak >= 2 {
-				next = "primary"
-			}
-		}
-		if next != "" {
-			log.Printf("fleet target set changed from %s to %s", s.active, next)
-			s.active, s.streak, s.rounds = next, 0, nil
-		}
-	}
+func (s *fleetSender) transition(next string) {
+	log.Printf("fleet target set changed from %s to %s", s.active, next)
+	s.active = next
+	s.generation++
+	clear(s.consecutiveFailures)
+	s.probeSuccesses = 0
+	s.probes = nil
 }
 
 func (s *fleetSender) ready() bool {

@@ -654,7 +654,7 @@ func main() {
 	flag.BoolVar(&fleetCfg.commands, "commands", true, "serve POST /v1/commands (fleet mode)")
 	flag.StringVar(&fallbackCSV, "fallback-targets", "", "comma-separated fallback ingest base URLs (fleet mode)")
 	flag.DurationVar(&fleetCfg.sendTimeout, "send-timeout", 3*time.Second, "per-target request timeout (fleet mode)")
-	flag.IntVar(&fleetCfg.failoverAfter, "failover-after", 3, "consecutive failed primary send rounds before failover")
+	flag.IntVar(&fleetCfg.failoverAfter, "failover-after", 3, "consecutive failed sends required for every primary URL before failover")
 	flag.DurationVar(&fleetCfg.probeInterval, "probe-interval", 15*time.Second, "primary probe interval while on fallback")
 	flag.StringVar(&fleetCfg.stateFile, "state-file", "", "persistent command state path (fleet mode)")
 	if err := parseEnvFlags(flag.CommandLine, os.Args[1:]); err != nil {

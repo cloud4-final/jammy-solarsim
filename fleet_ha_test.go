@@ -470,6 +470,54 @@ func TestFleetReplayWindowSurvivesWritesAndRestart(t *testing.T) {
 	}
 }
 
+func waitForFleetTarget(t *testing.T, s *fleetSender, target string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.mu.Lock()
+		busy := s.inflight[target]
+		s.mu.Unlock()
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("target %s did not complete", target)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestFleetStaggeredPrimaryFailuresTriggerFailover(t *testing.T) {
+	const a, b = "http://a", "http://b"
+	cfg := fleetConfig{targets: []string{a, b}, fallback: []string{"http://backup"}, sendTimeout: 10 * time.Second, failoverAfter: 3}
+	s := newFleetSender(cfg, time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); s.work.Wait() }()
+	release := map[string]chan struct{}{a: make(chan struct{}, 1), b: make(chan struct{}, 1)}
+	send := func(ctx context.Context, target string) int {
+		select {
+		case <-release[target]:
+			return http.StatusServiceUnavailable
+		case <-ctx.Done():
+			return 0
+		}
+	}
+
+	// Each tick after the first skips the target whose previous request is held.
+	for i, target := range []string{a, b, a, b, a, b} {
+		s.tick(ctx, send)
+		release[target] <- struct{}{}
+		waitForFleetTarget(t, s, target)
+		want := "primary"
+		if i == 5 {
+			want = "fallback"
+		}
+		if got := s.activeSet(); got != want {
+			t.Fatalf("after completion %d, active=%s want %s", i+1, got, want)
+		}
+	}
+}
+
 func TestFleetPartialFailureDoesNotTriggerFailover(t *testing.T) {
 	s := newFleetSender(fleetConfig{targets: []string{"http://healthy", "http://failed"}, fallback: []string{"http://backup"}, sendTimeout: 5 * time.Second, failoverAfter: 2}, time.Now)
 	release := make(chan struct{}, 1)
@@ -495,18 +543,9 @@ func TestFleetPartialFailureDoesNotTriggerFailover(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("failed target did not send")
 		}
-		deadline := time.Now().Add(time.Second)
-		for {
-			s.mu.Lock()
-			busy := s.inflight["http://failed"]
-			s.mu.Unlock()
-			if !busy {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("failed target did not complete")
-			}
-			time.Sleep(time.Millisecond)
+		waitForFleetTarget(t, s, "http://failed")
+		if got := s.activeSet(); got != "primary" {
+			t.Fatalf("while healthy target was in flight, active=%s want primary", got)
 		}
 	}
 	release <- struct{}{}
