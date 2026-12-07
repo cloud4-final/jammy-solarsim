@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -20,9 +21,9 @@ func TestFleetFailoverAndProbeRecovery(t *testing.T) {
 	cfg := fleetConfig{targets: []string{"http://a1", "http://a2"}, fallback: []string{"http://b"}, failoverAfter: 3, probeInterval: 15 * time.Second, interval: time.Second}
 	r := newFleetSender(cfg, c.now)
 	f.sender = r
-	tick := func(a1, a2 int, want string) {
+	check := func(dispatch func(context.Context, func(context.Context, string) int), a1, a2 int, want string) {
 		t.Helper()
-		r.tick(context.Background(), func(_ context.Context, target string) int {
+		dispatch(context.Background(), func(_ context.Context, target string) int {
 			switch target {
 			case "http://a1":
 				return a1
@@ -37,6 +38,7 @@ func TestFleetFailoverAndProbeRecovery(t *testing.T) {
 			t.Fatalf("active=%s want %s", got, want)
 		}
 	}
+	tick := func(a1, a2 int, want string) { check(r.tick, a1, a2, want) }
 	tick(0, 500, "primary")
 	tick(0, 202, "primary")
 	tick(0, 500, "primary")
@@ -44,11 +46,9 @@ func TestFleetFailoverAndProbeRecovery(t *testing.T) {
 	tick(0, 500, "fallback")
 	tick(202, 202, "fallback")
 	for _, status := range []int{202, 500, 202} {
-		c.add(15 * time.Second)
-		tick(status, 500, "fallback")
+		check(r.probe, status, 500, "fallback")
 	}
-	c.add(15 * time.Second)
-	tick(202, 500, "primary")
+	check(r.probe, 202, 500, "primary")
 }
 
 func TestFleetSlowTargetIsolationAndReadiness(t *testing.T) {
@@ -89,7 +89,7 @@ func TestFleetSlowTargetIsolationAndReadiness(t *testing.T) {
 		deadline := time.Now().Add(time.Second)
 		for {
 			r.mu.Lock()
-			busy := r.inflight["http://fast"] != nil
+			busy := r.inflight["http://fast"]
 			r.mu.Unlock()
 			if !busy {
 				break
@@ -235,5 +235,108 @@ func TestFleetCorruptStateStartsEmpty(t *testing.T) {
 	f.loadState(path)
 	if code, _ := post(t, f, cmd("first", testIDs[0], 1, "1", c.now().Add(time.Minute))); code != 200 {
 		t.Fatal(code)
+	}
+}
+
+func TestFleetRejectsOverlappingTargets(t *testing.T) {
+	cfg := fleetConfig{targets: []string{"http://a"}, fallback: []string{"http://a"}, listen: "127.0.0.1:0", interval: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := runFleet(ctx, cfg, nil); err == nil || !strings.Contains(err.Error(), "both -targets and -fallback-targets") {
+		t.Fatalf("overlapping targets: %v", err)
+	}
+}
+
+func TestFleetProbesBetweenTelemetryTicks(t *testing.T) {
+	requests := make(chan struct{}, 8)
+	var count atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := count.Add(1)
+		requests <- struct{}{}
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer primary.Close()
+	cfg := fleetConfig{ids: testIDs, targets: []string{primary.URL}, fallback: []string{"http://127.0.0.1:1"}, listen: "127.0.0.1:0", interval: time.Minute, probeInterval: 25 * time.Millisecond, sendTimeout: time.Second, failoverAfter: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	readings := testReadings(t)
+	done := make(chan error, 1)
+	go func() { done <- runFleet(ctx, cfg, readings) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	timeout := time.After(time.Second)
+	for range 3 {
+		select {
+		case <-requests:
+		case <-timeout:
+			t.Fatal("initial send plus two primary probes expected between fleet ticks")
+		}
+	}
+}
+
+func TestFleetSkippedTicksDoNotCountAsFailedAttempts(t *testing.T) {
+	s := newFleetSender(fleetConfig{targets: []string{"http://a"}, fallback: []string{"http://b"}, failoverAfter: 2, sendTimeout: time.Millisecond}, time.Now)
+	send := func(ctx context.Context, _ string) int {
+		<-ctx.Done()
+		return 0
+	}
+	// Hold the first completion through a skipped tick.
+	release := make(chan struct{})
+	s.tick(context.Background(), func(ctx context.Context, target string) int {
+		status := send(ctx, target)
+		<-release
+		return status
+	})
+	s.tick(context.Background(), send)
+	close(release)
+	s.work.Wait()
+	if got := s.activeSet(); got != "primary" {
+		t.Fatalf("one timeout changed active target set to %s", got)
+	}
+	s.tick(context.Background(), send)
+	s.work.Wait()
+	if got := s.activeSet(); got != "fallback" {
+		t.Fatalf("two distinct timeouts left active target set at %s", got)
+	}
+}
+
+func TestFleetProbeWhileFallbackSendIsInFlight(t *testing.T) {
+	cfg := fleetConfig{targets: []string{"http://a"}, fallback: []string{"http://b"}, failoverAfter: 1, sendTimeout: time.Second}
+	s := newFleetSender(cfg, time.Now)
+	ctx := context.Background()
+	s.tick(ctx, func(context.Context, string) int { return 500 })
+	s.work.Wait()
+	release := make(chan struct{})
+	defer func() { close(release); s.work.Wait() }()
+	started := make(chan struct{})
+	s.tick(ctx, func(context.Context, string) int {
+		close(started)
+		<-release
+		return 202
+	})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("fallback send did not start")
+	}
+	probed := make(chan string, 1)
+	s.probe(ctx, func(_ context.Context, target string) int {
+		probed <- target
+		return 202
+	})
+	select {
+	case target := <-probed:
+		if target != cfg.targets[0] {
+			t.Fatalf("probed %s", target)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("fallback send blocked primary probe")
 	}
 }

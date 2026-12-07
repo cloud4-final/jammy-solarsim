@@ -230,6 +230,9 @@ func listenFleet(raw string) ([]net.Listener, error) {
 }
 
 func runFleet(ctx context.Context, cfg fleetConfig, readings []reading) error {
+	if err := validateFleetTargets(cfg); err != nil {
+		return err
+	}
 	f := newFleet(cfg.ids, time.Now)
 	f.loadState(cfg.stateFile)
 	f.sender = newFleetSender(cfg, f.now)
@@ -263,7 +266,13 @@ func runFleet(ctx context.Context, cfg fleetConfig, readings []reading) error {
 	var seq uint64
 	tick := time.NewTicker(cfg.interval)
 	defer tick.Stop()
-	for {
+	var probes <-chan time.Time
+	if len(cfg.fallback) > 0 {
+		probeTicker := time.NewTicker(cfg.probeInterval)
+		defer probeTicker.Stop()
+		probes = probeTicker.C
+	}
+	emit := func(dispatch func(context.Context, func(context.Context, string) int)) error {
 		seq++
 		batch, err := buildFleetBatch(f, readings, cfg.ids, nonce, seq)
 		if err != nil {
@@ -273,15 +282,30 @@ func runFleet(ctx context.Context, cfg fleetConfig, readings []reading) error {
 		if err != nil {
 			return err
 		}
-		f.sender.tick(sendCtx, func(ctx context.Context, target string) int {
+		dispatch(sendCtx, func(ctx context.Context, target string) int {
 			return sendBatch(ctx, client, target, batch.BatchId, "none", len(raw), raw).status
 		})
+		return nil
+	}
+	if err := emit(f.sender.tick); err != nil {
+		return err
+	}
+	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case err := <-serveErr:
 			return err
 		case <-tick.C:
+			if err := emit(f.sender.tick); err != nil {
+				return err
+			}
+		case <-probes:
+			if f.sender.activeSet() == "fallback" {
+				if err := emit(f.sender.probe); err != nil {
+					return err
+				}
+			}
 		}
 	}
 }

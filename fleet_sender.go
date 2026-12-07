@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,26 +25,21 @@ type sendRound struct {
 	accepted bool
 }
 
-type sendAttempt struct {
-	rounds []*sendRound
-}
-
 type fleetSender struct {
-	mu        sync.Mutex
-	work      sync.WaitGroup
-	cfg       fleetConfig
-	now       func() time.Time
-	active    string
-	streak    int
-	nextProbe time.Time
-	rounds    []*sendRound
-	inflight  map[string]*sendAttempt
-	hosts     map[string]string
-	stats     map[string]*targetStats
+	mu       sync.Mutex
+	work     sync.WaitGroup
+	cfg      fleetConfig
+	now      func() time.Time
+	active   string
+	streak   int
+	rounds   []*sendRound
+	inflight map[string]bool
+	hosts    map[string]string
+	stats    map[string]*targetStats
 }
 
 func newFleetSender(cfg fleetConfig, now func() time.Time) *fleetSender {
-	s := &fleetSender{cfg: cfg, now: now, active: "primary", inflight: map[string]*sendAttempt{}, hosts: map[string]string{}, stats: map[string]*targetStats{}}
+	s := &fleetSender{cfg: cfg, now: now, active: "primary", inflight: map[string]bool{}, hosts: map[string]string{}, stats: map[string]*targetStats{}}
 	for _, group := range [][]string{cfg.targets, cfg.fallback} {
 		for _, target := range group {
 			u, _ := url.Parse(target) // Targets are validated during configuration.
@@ -72,55 +68,47 @@ func (s *fleetSender) tick(ctx context.Context, send func(context.Context, strin
 		return
 	}
 
-	// Probe first so a URL present in both sets sends only once on probe ticks.
-	if now := s.now(); !now.Before(s.nextProbe) {
-		s.nextProbe = now.Add(s.cfg.probeInterval)
-		s.startRound(ctx, send)
-		for _, target := range s.cfg.fallback {
-			if !containsTarget(s.cfg.targets, target) {
-				s.dispatch(ctx, []string{target}, nil, send)
-			}
-		}
-		return
-	}
 	s.dispatch(ctx, s.cfg.fallback, nil, send)
 }
 
-func containsTarget(targets []string, target string) bool {
-	for _, candidate := range targets {
-		if candidate == target {
-			return true
+func validateFleetTargets(cfg fleetConfig) error {
+	for _, target := range cfg.fallback {
+		if slices.Contains(cfg.targets, target) {
+			return fmt.Errorf("an ingest URL appears in both -targets and -fallback-targets")
 		}
 	}
-	return false
+	return nil
+}
+
+func (s *fleetSender) probe(ctx context.Context, send func(context.Context, string) int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == "fallback" {
+		s.startRound(ctx, send)
+	}
 }
 
 func (s *fleetSender) startRound(ctx context.Context, send func(context.Context, string) int) {
 	round := &sendRound{}
-	s.rounds = append(s.rounds, round)
 	s.dispatch(ctx, s.cfg.targets, round, send)
+	if round.pending > 0 {
+		s.rounds = append(s.rounds, round)
+	}
 	s.evaluateRounds()
 }
 
-// dispatch runs with mu held. An outstanding primary attempt supplies its
-// eventual result to the ticks that skipped it. A probe only counts a fresh 202.
+// dispatch runs with mu held. A round counts only newly dispatched attempts.
 func (s *fleetSender) dispatch(ctx context.Context, targets []string, round *sendRound, send func(context.Context, string) int) {
 	for _, target := range targets {
 		metrics := s.stats[s.hosts[target]]
-		if attempt := s.inflight[target]; attempt != nil {
+		if s.inflight[target] {
 			metrics.counts["skipped"]++
-			if round != nil && s.active == "primary" {
-				round.pending++
-				attempt.rounds = append(attempt.rounds, round)
-			}
 			continue
 		}
-		attempt := &sendAttempt{}
 		if round != nil {
 			round.pending++
-			attempt.rounds = append(attempt.rounds, round)
 		}
-		s.inflight[target] = attempt
+		s.inflight[target] = true
 		s.work.Add(1)
 		go func() {
 			defer s.work.Done()
@@ -139,7 +127,7 @@ func (s *fleetSender) dispatch(ctx context.Context, targets []string, round *sen
 			default:
 				metrics.counts["rejected"]++
 			}
-			for _, round := range attempt.rounds {
+			if round != nil {
 				round.pending--
 				round.accepted = round.accepted || status == http.StatusAccepted
 			}
@@ -148,7 +136,7 @@ func (s *fleetSender) dispatch(ctx context.Context, targets []string, round *sen
 	}
 }
 
-// Evaluate completed ticks in emission order, even when requests finish out of order.
+// Evaluate completed rounds in emission order, even when requests finish out of order.
 func (s *fleetSender) evaluateRounds() {
 	for len(s.rounds) > 0 {
 		round := s.rounds[0]
@@ -178,7 +166,6 @@ func (s *fleetSender) evaluateRounds() {
 		if next != "" {
 			log.Printf("fleet target set changed from %s to %s", s.active, next)
 			s.active, s.streak, s.rounds = next, 0, nil
-			s.nextProbe = s.now().Add(s.cfg.probeInterval)
 		}
 	}
 }
