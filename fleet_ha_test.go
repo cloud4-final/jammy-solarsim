@@ -340,3 +340,55 @@ func TestFleetProbeWhileFallbackSendIsInFlight(t *testing.T) {
 		t.Fatal("fallback send blocked primary probe")
 	}
 }
+
+func TestFleetCommandDirectorySyncCanRetry(t *testing.T) {
+	c := newClock()
+	path := filepath.Join(t.TempDir(), "fleet.json")
+	f := newFleet(testIDs, c.now)
+	f.loadState(path)
+	until := c.now().Add(time.Minute)
+	older := cmd("older", testIDs[0], 4, "1", until)
+	pending := cmd("pending", testIDs[0], 5, "2", until)
+	next := cmd("next", testIDs[0], 6, "4", until)
+	if code, _ := post(t, f, older); code != 200 {
+		t.Fatal(code)
+	}
+	fail := true
+	attempts := 0
+	f.syncStateDir = func(dir string) error {
+		attempts++
+		if fail {
+			return os.ErrPermission
+		}
+		return syncCommandStateDir(dir)
+	}
+	for _, body := range []string{pending, pending, older, next} {
+		if code, status := post(t, f, body); code != 500 || status != `{"status":"error"}` {
+			t.Fatalf("pending durability: %d %s", code, status)
+		}
+	}
+	if attempts != 4 {
+		t.Fatalf("directory sync attempted %d times, want 4", attempts)
+	}
+	if got := f.powerKW(testIDs[0], 12); got != 11 {
+		t.Fatalf("unconfirmed curtailment applied: %v", got)
+	}
+	fail = false
+	if code, status := post(t, f, pending); code != 200 || status != `{"status":"acked"}` {
+		t.Fatalf("pending command retry: %d %s", code, status)
+	}
+	if attempts != 5 {
+		t.Fatalf("retry rewrote or failed to sync pending snapshot: %d sync attempts", attempts)
+	}
+	if got := f.powerKW(testIDs[0], 12); got != 9 {
+		t.Fatalf("confirmed curtailment was not applied once: %v", got)
+	}
+	if code, _ := post(t, f, next); code != 200 {
+		t.Fatalf("new command after sync: %d", code)
+	}
+	f = newFleet(testIDs, c.now)
+	f.loadState(path)
+	if got := f.powerKW(testIDs[0], 12); got != 5 {
+		t.Fatalf("restored power: %v", got)
+	}
+}

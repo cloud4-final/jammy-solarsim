@@ -39,16 +39,18 @@ type curtailment struct {
 }
 
 type fleet struct {
-	mu          sync.Mutex
-	now         func() time.Time
-	ids         []string
-	maxEpoch    map[string]int64
-	results     map[string]cmdResult
-	curtail     map[string][]curtailment
-	counts      map[string]int64
-	sender      *fleetSender
-	stateFile   string
-	resultOrder []string
+	mu           sync.Mutex
+	now          func() time.Time
+	ids          []string
+	maxEpoch     map[string]int64
+	results      map[string]cmdResult
+	curtail      map[string][]curtailment
+	counts       map[string]int64
+	sender       *fleetSender
+	stateFile    string
+	syncStateDir func(string) error
+	pendingState *commandState
+	resultOrder  []string
 }
 
 type fleetConfig struct {
@@ -68,7 +70,7 @@ var resultNames = []string{"acked", "stale_epoch", "error"}
 
 func newFleet(ids []string, now func() time.Time) *fleet {
 	f := &fleet{
-		now: now, ids: ids,
+		now: now, ids: ids, syncStateDir: syncCommandStateDir,
 		maxEpoch: map[string]int64{}, results: map[string]cmdResult{},
 		curtail: map[string][]curtailment{}, counts: map[string]int64{},
 	}
@@ -99,6 +101,13 @@ func (f *fleet) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
+	if err := f.confirmPendingState(); err != nil {
+		log.Printf("fleet state directory sync failed: %v", err)
+		f.counts["error"]++
+		f.mu.Unlock()
+		writeStatus(w, http.StatusInternalServerError, "error")
+		return
+	}
 	res, found := f.results[c.CommandID]
 	if !found {
 		if *c.Epoch < f.maxEpoch[c.AssetID] {

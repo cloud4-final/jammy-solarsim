@@ -115,6 +115,10 @@ func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error
 		if err := writeCommandState(f.stateFile, state); err != nil {
 			return err
 		}
+		if err := f.syncStateDir(filepath.Dir(f.stateFile)); err != nil {
+			f.pendingState = &state
+			return fmt.Errorf("sync state directory: %w", err)
+		}
 	}
 	if len(f.resultOrder) == commandResultLimit {
 		delete(f.results, f.resultOrder[0])
@@ -122,6 +126,28 @@ func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error
 	f.resultOrder = append(order, c.CommandID)
 	f.results[c.CommandID] = res
 	f.maxEpoch, f.curtail = epochs, active
+	return nil
+}
+
+// confirmPendingState retries durability of the existing rename before serving
+// any cached result or accepting a new command. The fleet lock must be held.
+func (f *fleet) confirmPendingState() error {
+	state := f.pendingState
+	if state == nil {
+		return nil
+	}
+	if err := f.syncStateDir(filepath.Dir(f.stateFile)); err != nil {
+		return err
+	}
+	f.maxEpoch, f.curtail = state.MaxEpoch, state.Curtailments
+	clear(f.results)
+	f.resultOrder = f.resultOrder[:0]
+	for _, result := range state.Results {
+		f.results[result.ID] = result.cmdResult
+		f.resultOrder = append(f.resultOrder, result.ID)
+	}
+	f.counts[state.Results[len(state.Results)-1].Status]++
+	f.pendingState = nil
 	return nil
 }
 
@@ -144,16 +170,17 @@ func writeCommandState(path string, state commandState) error {
 	if err = os.Rename(file.Name(), path); err != nil {
 		return err
 	}
-	// The rename has committed. A directory sync error cannot roll it back.
-	dir, err := os.Open(filepath.Dir(path))
-	if err == nil {
-		defer dir.Close()
-		err = dir.Sync()
-	}
-	if err != nil {
-		log.Printf("fleet state directory sync failed: %v", err)
-	}
+
 	return nil
+}
+
+func syncCommandStateDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func (f *fleet) handleState(w http.ResponseWriter, r *http.Request) {
