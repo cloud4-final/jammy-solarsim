@@ -268,6 +268,22 @@ func TestFleetCLIProcess(t *testing.T) {
 	}
 }
 
+func TestLegacyCLIIgnoresFleetEnvironment(t *testing.T) {
+	for _, mode := range []string{"rate", "plant"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("SOLARSIM_TEST_CLI_PROCESS", "1")
+			t.Setenv("SOLARSIM_MODE", "fleet")
+			t.Setenv("SOLARSIM_SEND_TIMEOUT", "invalid")
+			process := exec.Command(os.Args[0], "-test.run=^TestFleetCLIProcess$", "--",
+				"-mode", mode, "-dry-run", "-dry-run-batches", "1",
+				"-csv", "testdata/fleet_test.csv")
+			if output, err := process.CombinedOutput(); err != nil {
+				t.Fatalf("%s dry-run failed: %v\n%s", mode, err, output)
+			}
+		})
+	}
+}
+
 func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
 	batches := make(chan *pb.EventBatch, 16)
 	ingest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

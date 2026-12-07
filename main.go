@@ -621,17 +621,39 @@ func parseEnvFlags(fs *flag.FlagSet, args []string) error {
 	}
 	explicit := map[string]bool{}
 	fs.Visit(func(fl *flag.Flag) { explicit[fl.Name] = true })
-	var envErr error
-	fs.VisitAll(func(fl *flag.Flag) {
-		if explicit[fl.Name] || envErr != nil {
-			return
+	setFromEnv := func(name string) error {
+		if explicit[name] {
+			return nil
 		}
-		key := "SOLARSIM_" + strings.ToUpper(strings.ReplaceAll(fl.Name, "-", "_"))
+		key := "SOLARSIM_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
 		if value, ok := os.LookupEnv(key); ok {
-			if err := fs.Set(fl.Name, value); err != nil {
-				envErr = fmt.Errorf("invalid value for %s", key)
+			if err := fs.Set(name, value); err != nil {
+				return fmt.Errorf("invalid value for %s", key)
 			}
 		}
+		return nil
+	}
+
+	fleetMode := false
+	if mode := fs.Lookup("mode"); mode != nil {
+		if err := setFromEnv(mode.Name); err != nil {
+			return err
+		}
+		fleetMode = mode.Value.String() == "fleet"
+	}
+	var envErr error
+	fs.VisitAll(func(fl *flag.Flag) {
+		if fl.Name == "mode" || envErr != nil {
+			return
+		}
+		if !fleetMode {
+			switch fl.Name {
+			case "plant-ids", "listen", "commands", "fallback-targets",
+				"send-timeout", "failover-after", "probe-interval", "state-file":
+				return
+			}
+		}
+		envErr = setFromEnv(fl.Name)
 	})
 	return envErr
 }

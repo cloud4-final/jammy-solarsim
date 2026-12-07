@@ -142,8 +142,10 @@ func TestFleetStateSurvivesRestart(t *testing.T) {
 
 func TestEnvironmentFlagsExplicitValueWins(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.String("mode", "rate", "")
 	interval := fs.Duration("interval", time.Second, "")
 	listen := fs.String("listen", ":8080", "")
+	t.Setenv("SOLARSIM_MODE", "fleet")
 	t.Setenv("SOLARSIM_INTERVAL", "3s")
 	t.Setenv("SOLARSIM_LISTEN", "127.0.0.1:0,127.0.0.1:1")
 	if err := parseEnvFlags(fs, []string{"-listen=:9090"}); err != nil {
@@ -151,6 +153,17 @@ func TestEnvironmentFlagsExplicitValueWins(t *testing.T) {
 	}
 	if *interval != 3*time.Second || *listen != ":9090" {
 		t.Fatalf("%v %s", *interval, *listen)
+	}
+}
+
+func TestFleetEnvironmentValidatesTimeout(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.String("mode", "rate", "")
+	fs.Duration("send-timeout", 3*time.Second, "")
+	t.Setenv("SOLARSIM_MODE", "fleet")
+	t.Setenv("SOLARSIM_SEND_TIMEOUT", "invalid")
+	if err := parseEnvFlags(fs, nil); err == nil || err.Error() != "invalid value for SOLARSIM_SEND_TIMEOUT" {
+		t.Fatalf("expected invalid fleet timeout error, got %v", err)
 	}
 }
 
