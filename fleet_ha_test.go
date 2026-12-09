@@ -221,7 +221,7 @@ func TestFleetProbesBetweenTelemetryTicks(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer primary.Close()
-	cfg := fleetConfig{deliveryConfig: deliveryConfig{fallback: []string{"http://127.0.0.1:1"}, probeInterval: 25 * time.Millisecond, sendTimeout: time.Second, failoverAfter: 1}, ids: testIDs, csvPath: fleetTestCSV, producerID: "solarsim", targets: []string{primary.URL}, listen: "127.0.0.1:0", interval: time.Minute}
+	cfg := fleetConfig{deliveryConfig: deliveryConfig{fallback: []string{"http://127.0.0.1:1"}, probeInterval: 25 * time.Millisecond, sendTimeout: time.Second, failoverAfter: 1}, ids: testIDs, producerID: "solarsim", targets: []string{primary.URL}, listen: "127.0.0.1:0", interval: time.Minute}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	done := make(chan error, 1)
@@ -480,7 +480,7 @@ func TestFleetIncompleteAcceptedResponseTriggersFailover(t *testing.T) {
 				ids: testIDs, targets: []string{primary.URL, peer.URL},
 				listen: "127.0.0.1:0", interval: 150 * time.Millisecond,
 				deliveryConfig: deliveryConfig{fallback: []string{fallback.URL}, probeInterval: time.Hour, sendTimeout: 100 * time.Millisecond, failoverAfter: 2, retryBackoffMax: 5 * time.Millisecond},
-				csvPath:        fleetTestCSV, producerID: "solarsim",
+				producerID:     "solarsim",
 			}
 
 			ctx, cancel := context.WithCancel(context.Background())

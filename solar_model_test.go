@@ -27,7 +27,7 @@ func testModelConfig(t *testing.T, args ...string) modelConfig {
 func testKST() *time.Location { return time.FixedZone("KST", 9*3600) }
 
 func TestModelNight(t *testing.T) {
-	cfg := fleetConfig{ids: []string{"a", "b", "c", "d"}, csvPath: "testdata/fleet_test.csv"}
+	cfg := fleetConfig{ids: []string{"a", "b", "c", "d"}}
 	src, err := newFleetTelemetry(cfg)
 	if err != nil {
 		t.Fatal(err)
