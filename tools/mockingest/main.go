@@ -148,9 +148,19 @@ func (m *mockIngest) handleBatches(w http.ResponseWriter, r *http.Request) {
 	m.rawBytes += int64(len(raw))
 	m.mu.Unlock()
 
+	resp := struct {
+		Status   string `json:"status"`
+		BatchID  string `json:"batch_id"`
+		Accepted int    `json:"accepted"`
+	}{
+		Status:   "accepted",
+		BatchID:  batch.BatchId,
+		Accepted: len(batch.Events),
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
-	_, _ = io.WriteString(w, `{"status":"accepted"}`)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (m *mockIngest) handleFault(w http.ResponseWriter, r *http.Request) {

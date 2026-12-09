@@ -14,6 +14,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type batchReceipt struct {
+	Status   string `json:"status"`
+	BatchID  string `json:"batch_id"`
+	Accepted int    `json:"accepted"`
+}
+
 func TestMockIngestBatchesFaultAndStats(t *testing.T) {
 	m, err := newMockIngest()
 	if err != nil {
@@ -62,9 +68,17 @@ func TestMockIngestBatchesFaultAndStats(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var receipt batchReceipt
+		if err := json.NewDecoder(r.Body).Decode(&receipt); err != nil {
+			r.Body.Close()
+			t.Fatal(err)
+		}
 		r.Body.Close()
 		if r.StatusCode != http.StatusAccepted {
 			t.Fatalf("status=%d", r.StatusCode)
+		}
+		if receipt.Status != "accepted" || receipt.BatchID != "b-1" || receipt.Accepted != 2 {
+			t.Fatalf("unexpected receipt: %+v", receipt)
 		}
 	}
 
@@ -91,9 +105,17 @@ func TestMockIngestBatchesFaultAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var receipt batchReceipt
+	if err := json.NewDecoder(r.Body).Decode(&receipt); err != nil {
+		r.Body.Close()
+		t.Fatal(err)
+	}
 	r.Body.Close()
 	if r.StatusCode != http.StatusAccepted {
 		t.Fatalf("zstd status=%d", r.StatusCode)
+	}
+	if receipt.Status != "accepted" || receipt.BatchID != "b-2" || receipt.Accepted != 1 {
+		t.Fatalf("unexpected zstd receipt: %+v", receipt)
 	}
 
 	// Verify delay fault.
