@@ -524,6 +524,17 @@ func validateFleetTargets(cfg fleetConfig) error {
 			return fmt.Errorf("an ingest URL appears in both -targets and -fallback-targets")
 		}
 	}
+	seenHosts := make(map[string]struct{}, len(cfg.targets)+len(cfg.fallback))
+	for _, target := range slices.Concat(cfg.targets, cfg.fallback) {
+		u, err := url.Parse(target)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("invalid target URL %q", target)
+		}
+		if _, dup := seenHosts[u.Host]; dup {
+			return fmt.Errorf("duplicate target host %q", u.Host)
+		}
+		seenHosts[u.Host] = struct{}{}
+	}
 	return nil
 }
 

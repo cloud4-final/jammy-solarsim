@@ -598,3 +598,68 @@ func TestDeliveryMetricsSetLabelOnLastSuccess(t *testing.T) {
 		t.Fatalf("expected set label on last_success_timestamp_seconds, got:\n%s", m)
 	}
 }
+
+func TestFleetRejectsDuplicateTargetHosts(t *testing.T) {
+	cases := []struct {
+		name     string
+		targets  []string
+		fallback []string
+		wantErr  string
+	}{
+		{
+			name:     "primary and fallback same host different scheme",
+			targets:  []string{"http://a:8080"},
+			fallback: []string{"https://a:8080"},
+			wantErr:  `duplicate target host "a:8080"`,
+		},
+		{
+			name:     "primary and fallback same host different path",
+			targets:  []string{"http://a:8080/p1"},
+			fallback: []string{"http://a:8080/p2"},
+			wantErr:  `duplicate target host "a:8080"`,
+		},
+		{
+			name:    "duplicate host within primary",
+			targets: []string{"http://a:8080/p1", "https://a:8080/p2"},
+			wantErr: `duplicate target host "a:8080"`,
+		},
+		{
+			name:     "duplicate host within fallback",
+			targets:  []string{"http://a:8080"},
+			fallback: []string{"http://b:8080/p1", "https://b:8080/p2"},
+			wantErr:  `duplicate target host "b:8080"`,
+		},
+		{
+			name:     "distinct hosts",
+			targets:  []string{"http://a:8080", "http://b:8080"},
+			fallback: []string{"http://c:8080"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := fleetConfig{
+				targets:        tc.targets,
+				listen:         "127.0.0.1:0",
+				interval:       time.Hour,
+				deliveryConfig: deliveryConfig{fallback: tc.fallback},
+			}
+			err := validateFleetTargets(cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateFleetTargets error = %v, want %q", err, tc.wantErr)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if runErr := runFleet(ctx, cfg); runErr == nil || !strings.Contains(runErr.Error(), tc.wantErr) {
+				t.Fatalf("runFleet error = %v, want %q", runErr, tc.wantErr)
+			}
+		})
+	}
+}
