@@ -41,11 +41,11 @@ const fleetTestCSV = "testdata/fleet_test.csv"
 
 func testReadings(t *testing.T) telemetry {
 	t.Helper()
-	src, err := newFleetTelemetry(fleetConfig{csvPath: fleetTestCSV})
+	rows, err := loadReadings(fleetTestCSV)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return src
+	return csvTelemetry(rows)
 }
 
 func eventKW(t *testing.T, b *pb.EventBatch, id string) float64 {
