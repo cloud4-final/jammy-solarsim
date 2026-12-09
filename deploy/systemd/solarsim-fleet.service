@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=%h/.config/solarsim/fleet.env
-ExecStart=%h/solarsim/solarsim -mode fleet -csv %h/solarsim/fleet_test.csv -interval 5s -state-file %h/solarsim/fleet-state.json
+ExecStart=%h/solarsim/solarsim -mode fleet -interval 5s -state-file %h/solarsim/fleet-state.json
 Restart=on-failure
 RestartSec=3
 

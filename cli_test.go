@@ -31,19 +31,65 @@ func TestFleetCLIProcess(t *testing.T) {
 	}
 }
 
-func TestLegacyCLIIgnoresFleetEnvironment(t *testing.T) {
-	for _, mode := range []string{"rate", "plant"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv("SOLARSIM_TEST_CLI_PROCESS", "1")
-			t.Setenv("SOLARSIM_MODE", "fleet")
-			t.Setenv("SOLARSIM_SEND_TIMEOUT", "invalid")
-			process := exec.Command(os.Args[0], "-test.run=^TestFleetCLIProcess$", "--",
-				"-mode", mode, "-dry-run", "-dry-run-batches", "1",
-				"-csv", "testdata/fleet_test.csv")
-			if output, err := process.CombinedOutput(); err != nil {
-				t.Fatalf("%s dry-run failed: %v\n%s", mode, err, output)
+func TestCLIRejectsModeFlags(t *testing.T) {
+	groups := []struct {
+		allowed string
+		flags   string
+	}{
+		{"rate", "wire-mb-s raw-mb-s events-s assets"},
+		{"plant", "plants"},
+		{"plant fleet", "interval"},
+		{"rate plant", "profile asset-prefix events-per-batch csv duration warmup grace max-in-flight dry-run dry-run-batches synth-blob-bytes"},
+		{"fleet", "plant-ids plant-capacity-kw plant-lat plant-lon weather-seed sky listen commands state-file fallback-targets send-timeout failover-after probe-interval retry-buffer retry-max-age retry-backoff-max curtail-ramp-pct-s curtail-delay"},
+	}
+	for _, mode := range []string{"rate", "plant", "fleet"} {
+		for _, group := range groups {
+			if strings.Contains(group.allowed, mode) {
+				continue
 			}
-		})
+			for _, name := range strings.Fields(group.flags) {
+				for _, source := range []string{"CLI", "env"} {
+					t.Run(mode+"/"+name+"/"+source, func(t *testing.T) {
+						args := []string{"-mode", mode}
+						if source == "CLI" {
+							args = append(args, "-"+name+"=invalid")
+						} else {
+							t.Setenv(flagEnv(name), "invalid")
+						}
+						assertCLIExit2(t, "flag -"+name+" is not used by -mode "+mode, args...)
+					})
+				}
+			}
+		}
+	}
+}
+
+func assertCLIExit2(t *testing.T, want string, args ...string) {
+	t.Helper()
+	process := exec.Command(os.Args[0], append([]string{"-test.run=^TestFleetCLIProcess$", "--"}, args...)...)
+	process.Env = append(os.Environ(), "SOLARSIM_TEST_CLI_PROCESS=1")
+	out, err := process.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 || !strings.Contains(string(out), want) {
+		t.Fatalf("wanted exit 2 with %q, got %v: %s", want, err, out)
+	}
+}
+
+func TestCLIVolumeAndVersion(t *testing.T) {
+	for _, flags := range [][]string{nil, {"-wire-mb-s=0.05", "-events-s=20"}} {
+		assertCLIExit2(t, "exactly one", append([]string{"-dry-run"}, flags...)...)
+	}
+	process := exec.Command(os.Args[0], "-test.run=^TestFleetCLIProcess$", "--", "-version")
+	process.Env = append(os.Environ(), "SOLARSIM_TEST_CLI_PROCESS=1")
+	out, err := process.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "version=") || !strings.Contains(string(out), "revision=") || !strings.Contains(string(out), "modified=") {
+		t.Fatalf("wanted version, revision and modified fields, got %v: %s", err, out)
+	}
+}
+
+func TestCLISynthBlobRange(t *testing.T) {
+	assertCLIExit2(t, "requires -profile synth-large", "-mode=plant", "-synth-blob-bytes=256")
+	for _, size := range []string{"0", "65537"} {
+		assertCLIExit2(t, "must be in 1..65536", "-mode=plant", "-profile=synth-large", "-synth-blob-bytes="+size)
 	}
 }
 

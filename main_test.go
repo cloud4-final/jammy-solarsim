@@ -23,7 +23,7 @@ func TestEmbeddedCSVAndZstdCompression(t *testing.T) {
 	if len(readings) != 68778 {
 		t.Fatalf("got %d rows, want 68778", len(readings))
 	}
-	cfg := config{mode: "rate", compress: "zstd", eventsPerBatch: 1000, assets: 22, assetPrefix: "solar", dryRunBatches: 10}
+	cfg := config{mode: "rate", compress: "zstd", eventsPerBatch: 1000, assets: 22, assetPrefix: "solar", producerID: "solarsim-bulk", profile: "solar", dryRunBatches: 10, maxInFlight: 32}
 	sum, err := runDry(readings, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -34,12 +34,16 @@ func TestEmbeddedCSVAndZstdCompression(t *testing.T) {
 	t.Logf("10 batches (10k solar events): raw=%dB wire=%dB zstd_savings=%.2f%%",
 		sum.RawBytes, sum.WireBytes, sum.CompressionPct)
 
-	enc, err := newBatchEncoder(readings, "test", 0, cfg)
+	src, err := newBulkSource(readings, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := newBatchEncoder(src, "test", 0, 0, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer enc.Close()
-	bid, _, wire, err := enc.nextBatch(50, time.Now())
+	bid, _, wire, err := enc.nextBatch(bulkTicket{events: 50}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +80,7 @@ func TestEmbeddedCSVAndZstdCompression(t *testing.T) {
 	}
 }
 
-func TestRunLivePlantAndRateModes(t *testing.T) {
+func TestRunLivePlantCompression(t *testing.T) {
 	readings, err := loadReadings("")
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +131,7 @@ func TestRunLivePlantAndRateModes(t *testing.T) {
 		cfg := config{
 			mode: "plant", compress: comp, targets: []string{srv.URL}, plants: 400, interval: 100 * time.Millisecond,
 			warmup: 50 * time.Millisecond, duration: 350 * time.Millisecond, grace: time.Second,
-			eventsPerBatch: 200, assets: 22, assetPrefix: "solar", maxInFlight: 8,
+			eventsPerBatch: 200, assetPrefix: "bulk", maxInFlight: 8, profile: "synth-small", producerID: "solarsim-bulk",
 		}
 		sum, err := runLive(context.Background(), readings, cfg)
 		srv.Close()

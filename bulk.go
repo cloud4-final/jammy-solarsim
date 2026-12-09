@@ -11,12 +11,10 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	pb "github.com/cloud4-final/jammy-solarsim/pb/jammyv1"
@@ -41,6 +39,11 @@ type config struct {
 	targets        []string
 	csvPath        string
 	wireMBs        float64
+	rawMBs         float64
+	eventsS        float64
+	profile        string
+	producerID     string
+	synthBlobBytes int
 	plants         int
 	interval       time.Duration
 	duration       time.Duration
@@ -76,6 +79,7 @@ type summary struct {
 	WireBytes         int64              `json:"wire_bytes"`
 	CompressionPct    float64            `json:"zstd_savings_pct"`
 	AchievedWireMBs   float64            `json:"achieved_wire_mb_s"`
+	AchievedEventsS   float64            `json:"achieved_events_s"`
 	AchievedRawMBs    float64            `json:"achieved_raw_mb_s"`
 	P50MS             float64            `json:"p50_ms"`
 	P95MS             float64            `json:"p95_ms"`
@@ -169,39 +173,151 @@ func clamp(v, lo, hi float64) float64 {
 	return v
 }
 
-type batchEncoder struct {
-	readings    []reading
-	cursor      int
-	nonce       string
-	targetID    int
-	seq         uint64
-	assets      int
-	assetPrefix string
-	compress    string
-	marshal     proto.MarshalOptions
-	zw          *zstd.Encoder
-	rawScratch  []byte
+func validateBulk(cfg *config, set map[string]bool) error {
+	if cfg.mode == "rate" {
+		n := 0
+		for _, name := range []string{"wire-mb-s", "raw-mb-s", "events-s"} {
+			if set[name] {
+				n++
+			}
+		}
+		if n != 1 {
+			return fmt.Errorf("rate mode requires exactly one of -wire-mb-s, -raw-mb-s or -events-s")
+		}
+		rate := cfg.volumeRate()
+		if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+			return fmt.Errorf("volume rate must be finite and positive")
+		}
+	}
+	switch cfg.profile {
+	case "solar", "synth-small", "synth-large":
+	default:
+		return fmt.Errorf("invalid -profile %q: want solar, synth-small or synth-large", cfg.profile)
+	}
+	if set["synth-blob-bytes"] && cfg.profile != "synth-large" {
+		return fmt.Errorf("-synth-blob-bytes requires -profile synth-large")
+	}
+	if cfg.synthBlobBytes < 1 || cfg.synthBlobBytes > 65536 {
+		return fmt.Errorf("-synth-blob-bytes must be in 1..65536")
+	}
+	if cfg.eventsPerBatch < 1 || cfg.eventsPerBatch > 10000 || cfg.assets < 1 || cfg.plants < 1 ||
+		cfg.maxInFlight < 1 || cfg.dryRunBatches < 1 || cfg.interval <= 0 ||
+		cfg.duration < 0 || cfg.warmup < 0 || cfg.grace < 0 || strings.TrimSpace(cfg.assetPrefix) == "" {
+		return fmt.Errorf("bulk requires 1..10000 events per batch, positive counts and interval, nonnegative durations and a nonempty asset prefix")
+	}
+	return nil
 }
 
-func newBatchEncoder(readings []reading, nonce string, targetID int, cfg config) (*batchEncoder, error) {
+func (cfg config) volumeRate() float64 {
+	switch {
+	case cfg.wireMBs != 0:
+		return cfg.wireMBs * 1e6
+	case cfg.rawMBs != 0:
+		return cfg.rawMBs * 1e6
+	default:
+		return cfg.eventsS
+	}
+}
+
+func (cfg config) batchSize() int {
+	if cfg.profile == "synth-large" {
+		// Leave space for the envelope and zstd overhead inside the 16 MiB wire limit.
+		return max(1, min(cfg.eventsPerBatch, (15<<20)/(cfg.synthBlobBytes+len(cfg.assetPrefix)+len(cfg.producerID)+256)))
+	}
+	return cfg.eventsPerBatch
+}
+
+func (r reading) solar(asset string) *pb.SolarReading {
+	return &pb.SolarReading{
+		AssetId: asset, PowerKw: r.powerKw, IrradianceWm2: r.irradianceWm2,
+		TemperatureC: r.temperatureC, Status: r.status,
+	}
+}
+
+type readingSeries struct {
+	rows    []reading
+	encoded []byte
+	offsets []int
+}
+
+type bulkSource struct {
+	all    readingSeries
+	plants []readingSeries
+}
+
+func newBulkSource(rows []reading, cfg config) (bulkSource, error) {
+	src := bulkSource{all: readingSeries{rows: rows}}
+	if cfg.mode == "plant" {
+		inverters := make(map[int]int)
+		for _, row := range rows {
+			idx, found := inverters[row.inverterIdx]
+			if !found {
+				idx = len(src.plants)
+				inverters[row.inverterIdx] = idx
+				src.plants = append(src.plants, readingSeries{})
+			}
+			src.plants[idx].rows = append(src.plants[idx].rows, row)
+		}
+	}
+	if cfg.profile != "synth-large" {
+		return src, nil
+	}
+	marshal := func(series *readingSeries) error {
+		for _, row := range series.rows {
+			series.offsets = append(series.offsets, len(series.encoded))
+			var err error
+			series.encoded, err = proto.MarshalOptions{}.MarshalAppend(series.encoded, row.solar("inverter-"+strconv.Itoa(row.inverterIdx)))
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if cfg.mode == "plant" {
+		for i := range src.plants {
+			if err := marshal(&src.plants[i]); err != nil {
+				return src, err
+			}
+		}
+		return src, nil
+	}
+	err := marshal(&src.all)
+	return src, err
+}
+
+type bulkTicket struct {
+	events     int
+	firstPlant int
+	plantTick  int
+	measure    bool
+	estimated  time.Duration
+}
+
+type batchEncoder struct {
+	source      bulkSource
+	cfg         config
+	cursor      int
+	idPrefix    string
+	seq         uint64
+	zw          *zstd.Encoder
+	rawScratch  []byte
+	wireScratch []byte
+}
+
+func newBatchEncoder(src bulkSource, nonce string, targetID, workerID int, cfg config) (*batchEncoder, error) {
 	var zw *zstd.Encoder
 	if cfg.compress == "zstd" {
 		var err error
-		zw, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+		zw, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
 		if err != nil {
 			return nil, err
 		}
 	}
+	n := len(src.all.rows)
 	return &batchEncoder{
-		readings:    readings,
-		cursor:      (targetID * 1009) % len(readings),
-		nonce:       nonce,
-		targetID:    targetID,
-		assets:      cfg.assets,
-		assetPrefix: cfg.assetPrefix,
-		compress:    cfg.compress,
-		marshal:     proto.MarshalOptions{Deterministic: true},
-		zw:          zw,
+		source: src, cfg: cfg, zw: zw,
+		cursor:   (targetID*1009 + workerID*n/cfg.maxInFlight) % n,
+		idPrefix: fmt.Sprintf("%s-%s-t%d-w%d", cfg.producerID, nonce, targetID, workerID),
 	}, nil
 }
 
@@ -212,51 +328,83 @@ func (e *batchEncoder) Close() error {
 	return nil
 }
 
-func (e *batchEncoder) nextBatch(events int, now time.Time) (batchID string, rawBytes int, wire []byte, err error) {
+func (e *batchEncoder) nextBatch(ticket bulkTicket, now time.Time) (batchID string, rawBytes int, wire []byte, err error) {
 	e.seq++
-	batchID = fmt.Sprintf("solarsim-%s-t%d-%06d", e.nonce, e.targetID, e.seq)
+	batchID = fmt.Sprintf("%s-%06d", e.idPrefix, e.seq)
 	eb := &pb.EventBatch{
-		BatchId:    batchID,
-		ProducerId: "solarsim",
-		Events:     make([]*pb.Event, 0, events),
+		BatchId: batchID, ProducerId: e.cfg.producerID,
+		Events: make([]*pb.Event, 0, ticket.events),
 	}
-	nowMs := now.UTC().UnixMilli()
-	for j := range events {
-		row := e.readings[e.cursor]
-		e.cursor = (e.cursor + 1) % len(e.readings)
-		assetNum := (row.inverterIdx*7+j)%e.assets + 1
-		asset := fmt.Sprintf("%s-%06d", e.assetPrefix, assetNum)
-		sr := &pb.SolarReading{
-			AssetId:       asset,
-			PowerKw:       row.powerKw,
-			IrradianceWm2: row.irradianceWm2,
-			TemperatureC:  row.temperatureC,
-			Status:        row.status,
+	nowMs := now.UnixMilli()
+	for j := range ticket.events {
+		var series readingSeries
+		var rowIndex int
+		var asset string
+		if e.cfg.mode == "plant" {
+			plant := ticket.firstPlant + j
+			series = e.source.plants[plant%len(e.source.plants)]
+			rowIndex = (plant + ticket.plantTick) % len(series.rows)
+			asset = e.cfg.assetPrefix + "-" + strconv.Itoa(plant+1)
+		} else {
+			series = e.source.all
+			rowIndex = e.cursor
+			e.cursor = (e.cursor + 1) % len(series.rows)
+			assetNum := (series.rows[rowIndex].inverterIdx*7 + j) % e.cfg.assets
+			if assetNum < 0 {
+				assetNum += e.cfg.assets
+			}
+			asset = e.cfg.assetPrefix + "-" + paddedNumber(assetNum+1, 6)
 		}
-		payload, err := e.marshal.Marshal(sr)
+		payload, err := e.payload(series, rowIndex, asset)
 		if err != nil {
 			return "", 0, nil, err
 		}
 		eb.Events = append(eb.Events, &pb.Event{
-			EventId:         fmt.Sprintf("%s-%05d", batchID, j+1),
-			RoutingKey:      asset,
-			Profile:         "solar",
-			SchemaVersion:   1,
-			EventTimeUnixMs: nowMs - int64(j%1000),
-			Payload:         payload,
+			EventId: batchID + "-" + paddedNumber(j+1, 5), RoutingKey: asset,
+			Profile: e.cfg.profile, SchemaVersion: 1, EventTimeUnixMs: nowMs, Payload: payload,
 		})
 	}
-	raw, err := e.marshal.MarshalAppend(e.rawScratch[:0], eb)
+	raw, err := proto.MarshalOptions{}.MarshalAppend(e.rawScratch[:0], eb)
 	if err != nil {
 		return "", 0, nil, err
 	}
 	e.rawScratch = raw
+	wire = raw
 	if e.zw != nil {
-		wire = e.zw.EncodeAll(raw, nil)
-	} else {
-		wire = append([]byte(nil), raw...)
+		e.wireScratch = e.zw.EncodeAll(raw, e.wireScratch[:0])
+		wire = e.wireScratch
+	}
+	if len(raw) > 64<<20 || len(wire) > 16<<20 {
+		return "", 0, nil, fmt.Errorf("batch exceeds ingest size limits, reduce -events-per-batch")
 	}
 	return batchID, len(raw), wire, nil
+}
+
+func paddedNumber(n, width int) string {
+	digits := strconv.Itoa(n)
+	return "000000"[:max(0, width-len(digits))] + digits
+}
+
+func (e *batchEncoder) payload(series readingSeries, rowIndex int, asset string) ([]byte, error) {
+	row := series.rows[rowIndex]
+	if e.cfg.profile == "synth-large" {
+		blob := make([]byte, 0, e.cfg.synthBlobBytes)
+		start := series.offsets[rowIndex]
+		for len(blob) < cap(blob) {
+			n := min(cap(blob)-len(blob), len(series.encoded)-start)
+			blob = append(blob, series.encoded[start:start+n]...)
+			start = 0
+		}
+		return proto.Marshal(&pb.SynthLarge{Value: row.powerKw, Blob: blob})
+	}
+	solar, err := proto.Marshal(row.solar(asset))
+	if err != nil || e.cfg.profile == "solar" {
+		return solar, err
+	}
+	if len(solar) > 256 {
+		return nil, fmt.Errorf("solar row exceeds 256 bytes, reduce -asset-prefix length")
+	}
+	return proto.Marshal(&pb.SynthSmall{Value: row.powerKw, Pad: solar})
 }
 
 func newBatchRequest(ctx context.Context, baseURL, compress string, wire []byte) (*http.Request, error) {
@@ -306,20 +454,28 @@ func sendBatch(ctx context.Context, client *http.Client, baseURL, batchID, compr
 
 func runDry(readings []reading, cfg config) (*summary, error) {
 	nonce := randHex(4)
-	enc, err := newBatchEncoder(readings, nonce, 0, cfg)
+	src, err := newBulkSource(readings, cfg)
+	if err != nil {
+		return nil, err
+	}
+	enc, err := newBatchEncoder(src, nonce, 0, 0, cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer enc.Close()
 	var totalRaw, totalWire int64
+	var events int64
 	now := time.Now()
+	plan := targetPlan{plants: cfg.plants}
 	for range cfg.dryRunBatches {
-		_, rawLen, wire, err := enc.nextBatch(cfg.eventsPerBatch, now)
+		ticket, _ := plan.next(cfg)
+		_, rawLen, wire, err := enc.nextBatch(ticket, now)
 		if err != nil {
 			return nil, err
 		}
 		totalRaw += int64(rawLen)
 		totalWire += int64(len(wire))
+		events += int64(ticket.events)
 	}
 	pct := 0.0
 	if totalRaw > 0 {
@@ -329,255 +485,323 @@ func runDry(readings []reading, cfg config) (*summary, error) {
 		Mode:           cfg.mode + "-dry-run",
 		DatasetRows:    len(readings),
 		RequestsSent:   int64(cfg.dryRunBatches),
-		AcceptedEvents: int64(cfg.dryRunBatches) * int64(cfg.eventsPerBatch),
+		AcceptedEvents: events,
 		RawBytes:       totalRaw,
 		WireBytes:      totalWire,
 		CompressionPct: math.Round(pct*100) / 100,
 	}, nil
 }
 
-type encodedBatch struct {
-	batchID string
-	rawLen  int
-	wire    []byte
+type targetPlan struct {
+	url        string
+	firstPlant int
+	plants     int
+	plantSent  int
+	plantTick  int
 }
 
-func startProducerPool(ctx context.Context, readings []reading, nonce string, targetID, evPerBatch int, cfg config) (<-chan encodedBatch, func()) {
-	ch := make(chan encodedBatch, 128)
-	prodCtx, cancel := context.WithCancel(ctx)
-	var pwg sync.WaitGroup
-	nWorkers := max(2, runtime.GOMAXPROCS(0))
-	for w := range nWorkers {
-		pwg.Add(1)
-		go func(workerID int) {
-			defer pwg.Done()
-			enc, err := newBatchEncoder(readings, fmt.Sprintf("%s-w%d", nonce, workerID), targetID, cfg)
-			if err != nil {
-				return
-			}
-			defer enc.Close()
-			for prodCtx.Err() == nil {
-				bid, rLen, wBytes, err := enc.nextBatch(evPerBatch, time.Now())
-				if err != nil {
-					return
-				}
-				select {
-				case ch <- encodedBatch{bid, rLen, wBytes}:
-				case <-prodCtx.Done():
-					return
-				}
-			}
-		}(w)
+func (p *targetPlan) next(cfg config) (bulkTicket, time.Duration) {
+	size := cfg.batchSize()
+	if cfg.mode == "rate" {
+		return bulkTicket{events: size}, 0
 	}
-	stop := func() {
-		cancel()
-		pwg.Wait()
+	ticket := bulkTicket{
+		events: min(size, p.plants-p.plantSent), firstPlant: p.firstPlant + p.plantSent, plantTick: p.plantTick,
 	}
-	return ch, stop
+	elapsed := func(n int) time.Duration {
+		return time.Duration(float64(cfg.interval) * (float64(n) / float64(p.plants)))
+	}
+	step := elapsed(p.plantSent+ticket.events) - elapsed(p.plantSent)
+	p.plantSent += ticket.events
+	if p.plantSent == p.plants {
+		p.plantSent = 0
+		p.plantTick++
+	}
+	return ticket, max(time.Nanosecond, step)
+}
+
+type batchCost struct {
+	raw, wire int
+	ticket    bulkTicket
+}
+
+func (cfg config) rateStep(cost batchCost, events int) time.Duration {
+	units := events
+	switch {
+	case cfg.wireMBs > 0:
+		units = cost.wire
+	case cfg.rawMBs > 0:
+		units = cost.raw
+	}
+	ns := float64(units) * float64(time.Second) / cfg.volumeRate()
+	return time.Duration(min(float64(math.MaxInt64/2), max(1, ns)))
+}
+
+type bulkStats struct {
+	mu      sync.Mutex
+	totals  summary
+	perWire map[string]int64
+	events  int64
+	latency [len(latencyBounds) + 1]int64
+}
+
+var latencyBounds = [...]float64{0.1, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000, 2000, 5000, 10000, 30000}
+
+func (b *bulkStats) record(target string, s sample, events int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.totals.RequestsSent++
+	b.totals.Statuses[s.status]++
+	b.totals.AcceptedEvents += int64(s.accepted)
+	b.totals.RejectedEvents += int64(s.rejected)
+	b.totals.RawBytes += int64(s.rawBytes)
+	b.totals.WireBytes += int64(s.wireBytes)
+	b.totals.MaxMS = max(b.totals.MaxMS, s.durationMS)
+	b.perWire[target] += int64(s.wireBytes)
+	b.events += int64(events)
+	bucket, _ := slices.BinarySearch(latencyBounds[:], s.durationMS)
+	b.latency[bucket]++
+}
+
+func (b *bulkStats) skip() {
+	b.mu.Lock()
+	b.totals.NotSent++
+	b.mu.Unlock()
+}
+
+func (b *bulkStats) snapshot(elapsed time.Duration) summary {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := b.totals
+	out.Statuses = make(map[int]int64, len(b.totals.Statuses))
+	for status, count := range b.totals.Statuses {
+		out.Statuses[status] = count
+	}
+	secs := elapsed.Seconds()
+	out.ElapsedS = secs
+	if secs > 0 {
+		out.AchievedRawMBs = float64(out.RawBytes) / secs / 1e6
+		out.AchievedWireMBs = float64(out.WireBytes) / secs / 1e6
+		out.AchievedEventsS = float64(b.events) / secs
+		out.PerTargetAchieved = make(map[string]float64, len(b.perWire))
+		for target, n := range b.perWire {
+			out.PerTargetAchieved[target] = float64(n) / secs / 1e6
+		}
+	}
+	if out.RawBytes > 0 {
+		out.CompressionPct = math.Round(10000*(1-float64(out.WireBytes)/float64(out.RawBytes))) / 100
+	}
+	pct := func(q float64) float64 {
+		if out.RequestsSent == 0 {
+			return 0
+		}
+		rank := int64(math.Ceil(float64(out.RequestsSent) * q))
+		for i, bound := range latencyBounds {
+			rank -= b.latency[i]
+			if rank <= 0 {
+				return min(bound, out.MaxMS)
+			}
+		}
+		return out.MaxMS
+	}
+	out.P50MS, out.P95MS, out.P99MS = pct(.50), pct(.95), pct(.99)
+	return out
 }
 
 func runLive(ctx context.Context, readings []reading, cfg config) (*summary, error) {
+	src, err := newBulkSource(readings, cfg)
+	if err != nil {
+		return nil, err
+	}
 	nonce := randHex(4)
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConnsPerHost = cfg.maxInFlight
 	tr.MaxIdleConns = cfg.maxInFlight * len(cfg.targets)
 	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Transport: tr,
-		Timeout:   30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport: tr, Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	stats := &bulkStats{
+		totals:  summary{Mode: cfg.mode, DatasetRows: len(readings), Targets: cfg.targets, Statuses: make(map[int]int64)},
+		perWire: make(map[string]int64, len(cfg.targets)),
 	}
 
-	var mu sync.Mutex
-	samples := make([]sample, 0, 4096)
-	statuses := make(map[int]int64)
-	perTargetWire := make(map[string]int64)
-	var rawTotal, wireTotal, accTotal, rejTotal, notSent atomic.Int64
-
-	type targetPlan struct {
-		url      string
-		step     time.Duration
-		ch       <-chan encodedBatch
-		stopProd func()
+	// Stop issuing tickets on deadline or signal. In-flight sends have a
+	// separate context so they can complete within the grace period.
+	scheduleCtx, stopScheduling := context.WithCancel(ctx)
+	defer stopScheduling()
+	reqCtx, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
+	var schedules, workers sync.WaitGroup
+	var firstError error
+	var failOnce sync.Once
+	fail := func(err error) {
+		failOnce.Do(func() {
+			firstError = err
+			stopScheduling()
+		})
 	}
-	var plans []targetPlan
-	for ti, tgt := range cfg.targets {
-		enc, err := newBatchEncoder(readings, nonce+"p", ti, cfg)
-		if err != nil {
-			return nil, err
-		}
-		_, _, probeWire, err := enc.nextBatch(cfg.eventsPerBatch, time.Now())
-		enc.Close()
-		if err != nil {
-			return nil, err
-		}
-		var step time.Duration
-		batchSize := cfg.eventsPerBatch
-		if cfg.mode == "rate" {
-			step = time.Duration(float64(len(probeWire)) / (cfg.wireMBs * 1e6) * float64(time.Second))
-		} else {
-			batchesPerTick := max(1, (cfg.plants+len(cfg.targets)-1)/len(cfg.targets))
-			if batchesPerTick > cfg.eventsPerBatch {
-				nCalls := max(1, (batchesPerTick+cfg.eventsPerBatch-1)/cfg.eventsPerBatch)
-				step = cfg.interval / time.Duration(nCalls)
-			} else {
-				batchSize = batchesPerTick
-				step = cfg.interval
-			}
-		}
-		if step < 100*time.Microsecond {
-			step = 100 * time.Microsecond
-		}
-		ch, stopProd := startProducerPool(ctx, readings, nonce, ti, batchSize, cfg)
-		plans = append(plans, targetPlan{url: tgt, step: step, ch: ch, stopProd: stopProd})
-	}
-	defer func() {
-		for _, p := range plans {
-			p.stopProd()
-		}
-	}()
-
-	// Pre-warm encoder queues before starting the measurement clock.
-	for _, p := range plans {
-		for len(p.ch) < 16 {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-
 	startAt := time.Now()
 	measureStart := startAt.Add(cfg.warmup)
-	endAt := measureStart.Add(cfg.duration)
-
-	var wg sync.WaitGroup
-	for _, plan := range plans {
-		wg.Add(1)
-		go func(p targetPlan) {
-			defer wg.Done()
-			defer p.stopProd()
-			slots := make(chan struct{}, cfg.maxInFlight)
-			var reqWG sync.WaitGroup
-			reqCtx, cancelReq := context.WithDeadline(ctx, endAt.Add(cfg.grace))
-			defer cancelReq()
-
-			timer := time.NewTimer(0)
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
+	var endAt time.Time
+	if cfg.duration > 0 {
+		endAt = measureStart.Add(cfg.duration)
+	}
+	firstPlant := 0
+	for i, target := range cfg.targets {
+		plan := targetPlan{url: target, firstPlant: firstPlant}
+		if cfg.mode == "plant" {
+			plan.plants = cfg.plants / len(cfg.targets)
+			if i < cfg.plants%len(cfg.targets) {
+				plan.plants++
 			}
-			defer timer.Stop()
+			if plan.plants == 0 {
+				continue
+			}
+			firstPlant += plan.plants
+		}
 
-			for at := startAt; at.Before(endAt); at = at.Add(p.step) {
-				if wait := time.Until(at); wait > 0 {
-					timer.Reset(wait)
+		ready := make(chan chan bulkTicket, cfg.maxInFlight)
+		costs := make(chan batchCost, cfg.maxInFlight)
+		for worker := range cfg.maxInFlight {
+			enc, err := newBatchEncoder(src, nonce, i, worker, cfg)
+			if err != nil {
+				stopScheduling()
+				cancelRequests()
+				schedules.Wait()
+				workers.Wait()
+				return nil, err
+			}
+			tickets := make(chan bulkTicket, 1)
+			ready <- tickets
+			workers.Go(func() {
+				defer enc.Close()
+				for {
 					select {
-					case <-ctx.Done():
-						reqWG.Wait()
+					case <-scheduleCtx.Done():
 						return
-					case <-timer.C:
-					}
-				}
-				now := time.Now()
-				if !now.Before(endAt) {
-					break
-				}
-				var item encodedBatch
-				select {
-				case item = <-p.ch:
-				default:
-					if !now.Before(measureStart) {
-						notSent.Add(1)
-					}
-					continue
-				}
-				select {
-				case slots <- struct{}{}:
-					recordStats := !now.Before(measureStart)
-					reqWG.Add(1)
-					go func(it encodedBatch) {
-						defer func() {
-							<-slots
-							reqWG.Done()
-						}()
-						s := sendBatch(reqCtx, client, p.url, it.batchID, cfg.compress, it.rawLen, it.wire)
-						if !recordStats {
+					case ticket := <-tickets:
+						bid, raw, wire, err := enc.nextBatch(ticket, time.Now())
+						if err != nil {
+							fail(err)
 							return
 						}
-						rawTotal.Add(int64(s.rawBytes))
-						wireTotal.Add(int64(s.wireBytes))
-						accTotal.Add(int64(s.accepted))
-						rejTotal.Add(int64(s.rejected))
-						mu.Lock()
-						samples = append(samples, s)
-						statuses[s.status]++
-						perTargetWire[p.url] += int64(s.wireBytes)
-						mu.Unlock()
-					}(item)
-				default:
-					if !now.Before(measureStart) {
-						notSent.Add(1)
+						if cfg.mode == "rate" {
+							select {
+							case costs <- batchCost{raw: raw, wire: len(wire), ticket: ticket}:
+							case <-scheduleCtx.Done():
+							}
+						}
+						s := sendBatch(reqCtx, client, plan.url, bid, cfg.compress, raw, wire)
+						if ticket.measure {
+							stats.record(plan.url, s, ticket.events)
+						}
+						ready <- tickets
 					}
 				}
-			}
-			reqWG.Wait()
-		}(plan)
+			})
+		}
+		schedules.Go(func() {
+			scheduleBulk(scheduleCtx, cfg, plan, startAt, measureStart, endAt, ready, costs, stats)
+		})
 	}
-	wg.Wait()
 
-	durS := cfg.duration.Seconds()
-	lats := make([]float64, len(samples))
-	for i, s := range samples {
-		lats[i] = s.durationMS
+	scheduled := make(chan struct{})
+	go func() {
+		schedules.Wait()
+		close(scheduled)
+	}()
+	var progress <-chan time.Time
+	if cfg.duration == 0 {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		progress = ticker.C
 	}
-	slices.Sort(lats)
-	pctAt := func(p float64) float64 {
-		if len(lats) == 0 {
-			return 0
+
+	var elapsed time.Duration
+scheduling:
+	for {
+		select {
+		case <-scheduled:
+			elapsed = time.Since(measureStart)
+			if !endAt.IsZero() {
+				elapsed = min(elapsed, cfg.duration)
+			}
+			break scheduling
+		case at := <-progress:
+			out := stats.snapshot(max(0, at.Sub(measureStart)))
+			out.Mode += "-progress"
+			if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+				fail(err)
+			}
 		}
-		idx := min(len(lats)-1, int(math.Ceil(float64(len(lats))*p))-1)
-		if idx < 0 {
-			idx = 0
+	}
+	stopScheduling()
+	grace := time.AfterFunc(cfg.grace, cancelRequests)
+	defer grace.Stop()
+	workers.Wait()
+	if firstError != nil {
+		return nil, firstError
+	}
+	out := stats.snapshot(max(0, elapsed))
+	return &out, nil
+}
+
+func scheduleBulk(ctx context.Context, cfg config, plan targetPlan, startAt, measureStart, endAt time.Time, ready <-chan chan bulkTicket, costs <-chan batchCost, stats *bulkStats) {
+	timer := time.NewTimer(0)
+	timer.Stop()
+	defer timer.Stop()
+	at := startAt
+	var lastStep time.Duration
+	recordCost := func(cost batchCost) {
+		lastStep = cfg.rateStep(cost, cost.ticket.events)
+		// Replace the reservation with the actual cost. This allows other
+		// workers to encode while the scheduler accounts for every batch.
+		at = at.Add(lastStep - cost.ticket.estimated)
+	}
+	for {
+		wakeAt := at
+		if !endAt.IsZero() && endAt.Before(wakeAt) {
+			wakeAt = endAt
 		}
-		return math.Round(lats[idx]*100) / 100
+		timer.Reset(max(0, time.Until(wakeAt)))
+		select {
+		case <-ctx.Done():
+			return
+		case cost := <-costs:
+			timer.Stop()
+			recordCost(cost)
+			continue
+		case <-timer.C:
+		}
+		now := time.Now()
+		if ctx.Err() != nil || (!endAt.IsZero() && !now.Before(endAt)) {
+			return
+		}
+		ticket, step := plan.next(cfg)
+		ticket.measure = !now.Before(measureStart)
+		if cfg.mode == "rate" {
+			step = lastStep
+		}
+		ticket.estimated = step
+		select {
+		case worker := <-ready:
+			worker <- ticket
+			if step == 0 {
+				// The first batch calibrates the estimate for this target.
+				select {
+				case cost := <-costs:
+					recordCost(cost)
+				case <-ctx.Done():
+					return
+				}
+			}
+		default:
+			if ticket.measure {
+				stats.skip()
+			}
+		}
+		at = at.Add(step)
 	}
-	maxL := 0.0
-	if len(lats) > 0 {
-		maxL = math.Round(lats[len(lats)-1]*100) / 100
-	}
-	rawSum, wireSum := rawTotal.Load(), wireTotal.Load()
-	compPct := 0.0
-	if rawSum > 0 {
-		compPct = math.Round(100.0*(1.0-float64(wireSum)/float64(rawSum))*100) / 100
-	}
-	perT := make(map[string]float64, len(perTargetWire))
-	for k, v := range perTargetWire {
-		perT[k] = math.Round(float64(v)/durS/1e6*1000) / 1000
-	}
-	return &summary{
-		Mode:              cfg.mode,
-		DatasetRows:       len(readings),
-		Targets:           cfg.targets,
-		RequestsSent:      int64(len(samples)),
-		Statuses:          statuses,
-		AcceptedEvents:    accTotal.Load(),
-		RejectedEvents:    rejTotal.Load(),
-		RawBytes:          rawSum,
-		WireBytes:         wireSum,
-		CompressionPct:    compPct,
-		AchievedWireMBs:   math.Round(float64(wireSum)/durS/1e6*1000) / 1000,
-		AchievedRawMBs:    math.Round(float64(rawSum)/durS/1e6*1000) / 1000,
-		P50MS:             pctAt(0.50),
-		P95MS:             pctAt(0.95),
-		P99MS:             pctAt(0.99),
-		MaxMS:             maxL,
-		NotSent:           notSent.Load(),
-		ElapsedS:          math.Round(durS*100) / 100,
-		PerTargetAchieved: perT,
-	}, nil
 }
