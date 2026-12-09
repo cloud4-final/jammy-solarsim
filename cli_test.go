@@ -5,11 +5,13 @@ import (
 	"context"
 	"flag"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,19 +33,65 @@ func TestFleetCLIProcess(t *testing.T) {
 	}
 }
 
-func TestLegacyCLIIgnoresFleetEnvironment(t *testing.T) {
-	for _, mode := range []string{"rate", "plant"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv("SOLARSIM_TEST_CLI_PROCESS", "1")
-			t.Setenv("SOLARSIM_MODE", "fleet")
-			t.Setenv("SOLARSIM_SEND_TIMEOUT", "invalid")
-			process := exec.Command(os.Args[0], "-test.run=^TestFleetCLIProcess$", "--",
-				"-mode", mode, "-dry-run", "-dry-run-batches", "1",
-				"-csv", "testdata/fleet_test.csv")
-			if output, err := process.CombinedOutput(); err != nil {
-				t.Fatalf("%s dry-run failed: %v\n%s", mode, err, output)
+func TestCLIRejectsModeFlags(t *testing.T) {
+	groups := []struct {
+		allowed string
+		flags   string
+	}{
+		{"rate", "wire-mb-s raw-mb-s events-s assets"},
+		{"plant", "plants"},
+		{"plant fleet", "interval"},
+		{"rate plant", "profile asset-prefix events-per-batch csv duration warmup grace max-in-flight dry-run dry-run-batches synth-blob-bytes"},
+		{"fleet", "plant-ids plant-capacity-kw plant-lat plant-lon weather-seed sky listen commands state-file fallback-targets send-timeout failover-after probe-interval retry-buffer retry-max-age retry-backoff-max curtail-ramp-pct-s curtail-delay"},
+	}
+	for _, mode := range []string{"rate", "plant", "fleet"} {
+		for _, group := range groups {
+			if strings.Contains(group.allowed, mode) {
+				continue
 			}
-		})
+			for _, name := range strings.Fields(group.flags) {
+				for _, source := range []string{"CLI", "env"} {
+					t.Run(mode+"/"+name+"/"+source, func(t *testing.T) {
+						args := []string{"-mode", mode}
+						if source == "CLI" {
+							args = append(args, "-"+name+"=invalid")
+						} else {
+							t.Setenv(flagEnv(name), "invalid")
+						}
+						assertCLIExit2(t, "flag -"+name+" is not used by -mode "+mode, args...)
+					})
+				}
+			}
+		}
+	}
+}
+
+func assertCLIExit2(t *testing.T, want string, args ...string) {
+	t.Helper()
+	process := exec.Command(os.Args[0], append([]string{"-test.run=^TestFleetCLIProcess$", "--"}, args...)...)
+	process.Env = append(os.Environ(), "SOLARSIM_TEST_CLI_PROCESS=1")
+	out, err := process.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 || !strings.Contains(string(out), want) {
+		t.Fatalf("wanted exit 2 with %q, got %v: %s", want, err, out)
+	}
+}
+
+func TestCLIVolumeAndVersion(t *testing.T) {
+	for _, flags := range [][]string{nil, {"-wire-mb-s=0.05", "-events-s=20"}} {
+		assertCLIExit2(t, "exactly one", append([]string{"-dry-run"}, flags...)...)
+	}
+	process := exec.Command(os.Args[0], "-test.run=^TestFleetCLIProcess$", "--", "-version")
+	process.Env = append(os.Environ(), "SOLARSIM_TEST_CLI_PROCESS=1")
+	out, err := process.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "version=") || !strings.Contains(string(out), "revision=") || !strings.Contains(string(out), "modified=") {
+		t.Fatalf("wanted version, revision and modified fields, got %v: %s", err, out)
+	}
+}
+
+func TestCLISynthBlobRange(t *testing.T) {
+	assertCLIExit2(t, "requires -profile synth-large", "-mode=plant", "-synth-blob-bytes=256")
+	for _, size := range []string{"0", "65537"} {
+		assertCLIExit2(t, "must be in 1..65536", "-mode=plant", "-profile=synth-large", "-synth-blob-bytes="+size)
 	}
 }
 
@@ -70,11 +118,15 @@ func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
 	}
 	address := ln.Addr().String()
 	ln.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ids := []string{"plant-test-01", "plant-test-02", "plant-test-03", "pv-smoke-01"}
+	src, err := newFleetTelemetry(fleetConfig{ids: ids})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	process := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFleetCLIProcess$", "--",
-		"-mode", "fleet", "-csv", "testdata/fleet_test.csv",
-		"-plant-ids", "plant-test-01,plant-test-02,plant-test-03,pv-smoke-01",
+		"-mode", "fleet", "-plant-ids", strings.Join(ids, ","),
 		"-targets", ingest.URL, "-listen", address, "-interval", "30ms", "-commands=true")
 	process.Env = append(os.Environ(), "SOLARSIM_TEST_CLI_PROCESS=1")
 	var output bytes.Buffer
@@ -101,9 +153,31 @@ func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
 		}
 		return nil
 	}
+	available := func(batch *pb.EventBatch, plant int) float64 {
+		t.Helper()
+		if len(batch.Events) != len(ids) {
+			t.Fatalf("expected %d events, got %d", len(ids), len(batch.Events))
+		}
+		ev := batch.Events[plant]
+		if ev.RoutingKey != ids[plant] {
+			t.Fatalf("event %d routing key = %q", plant, ev.RoutingKey)
+		}
+		seq, err := strconv.ParseUint(batch.BatchId[strings.LastIndexByte(batch.BatchId, '-')+1:], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The model can vary with sub-millisecond time, which the envelope
+		// does not retain. Test the power with a small numerical tolerance.
+		row, err := src.Reading(plant, ids[plant], seq, time.UnixMilli(ev.EventTimeUnixMs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row.powerKw
+	}
+	const tolerance = 0.01
 	first := nextBatch()
-	if len(first.Events) != 4 || !matchesModelPower(t, first, "pv-smoke-01", 0) {
-		t.Fatalf("unexpected fourth plant in %v", first)
+	if got, want := eventKW(t, first, ids[3]), available(first, 3); math.Abs(got-want) > tolerance {
+		t.Fatalf("fourth plant power = %f, want %f", got, want)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+"/v1/commands",
 		strings.NewReader(cmd("fourth", "pv-smoke-01", 1, "7", time.Now().Add(time.Minute))))
@@ -120,13 +194,16 @@ func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
 	}
 	for {
 		batch := nextBatch()
-		if matchesModelPower(t, batch, "pv-smoke-01", 7) {
-			if len(batch.Events) != 4 || !matchesModelPower(t, batch, testIDs[0], 0) {
-				t.Fatalf("unexpected batch after curtailment: %v", batch)
-			}
-			break
-		} else if !matchesModelPower(t, batch, "pv-smoke-01", 0) {
-			t.Fatalf("unexpected fourth plant power: %v", eventKW(t, batch, "pv-smoke-01"))
+		if got, want := eventKW(t, batch, ids[0]), available(batch, 0); math.Abs(got-want) > tolerance {
+			t.Fatalf("first plant power = %f, want %f", got, want)
+		}
+		got, baseline := eventKW(t, batch, ids[3]), available(batch, 3)
+		want := max(0, baseline-7)
+		if got < want-tolerance || got > baseline+tolerance {
+			t.Fatalf("fourth plant power = %f, want bounds [%f, %f]", got, want, baseline)
+		}
+		if math.Abs(got-want) <= tolerance {
+			return
 		}
 	}
 }

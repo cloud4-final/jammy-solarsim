@@ -1,5 +1,4 @@
-// Command solarsim streams real solar plant EventBatch telemetry (Profile="solar", zstd+protobuf)
-// to JAMMY ingest endpoints for realistic load and compression testing.
+// Command solarsim sends fleet telemetry and bulk load to JAMMY ingest.
 package main
 
 import (
@@ -13,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -44,66 +44,161 @@ func parseTargets(raw string) ([]string, error) {
 	return out, nil
 }
 
+var modeFlags = map[string]string{
+	"mode": "", "targets": "", "compress": "", "producer-id": "", "version": "",
+	"wire-mb-s": "rate", "raw-mb-s": "rate", "events-s": "rate", "assets": "rate",
+	"plants": "plant", "interval": "plant fleet",
+	"profile": "rate plant", "asset-prefix": "rate plant", "events-per-batch": "rate plant",
+	"csv": "rate plant", "duration": "rate plant", "warmup": "rate plant",
+	"grace": "rate plant", "max-in-flight": "rate plant", "dry-run": "rate plant",
+	"dry-run-batches": "rate plant", "synth-blob-bytes": "rate plant",
+	"plant-ids": "fleet", "plant-capacity-kw": "fleet", "plant-lat": "fleet", "plant-lon": "fleet",
+	"weather-seed": "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
+	"fallback-targets": "fleet", "send-timeout": "fleet", "failover-after": "fleet", "probe-interval": "fleet",
+	"retry-buffer": "fleet", "retry-max-age": "fleet", "retry-backoff-max": "fleet",
+	"curtail-ramp-pct-s": "fleet", "curtail-delay": "fleet",
+}
+
+func flagEnv(name string) string {
+	return "SOLARSIM_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+}
+
+// Defer value validation until the mode has been resolved so unsupported
+// flags get the same error for CLI and env, including malformed values.
+type pendingFlag struct {
+	flag.Value
+	values []string
+}
+
+func (v *pendingFlag) Set(value string) error {
+	v.values = append(v.values, value)
+	return nil
+}
+
+func (v *pendingFlag) IsBoolFlag() bool {
+	b, ok := v.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
+}
+
 func parseEnvFlags(fs *flag.FlagSet, args []string) error {
-	if err := fs.Parse(args); err != nil {
+	pending := make(map[string]*pendingFlag)
+	fs.VisitAll(func(fl *flag.Flag) {
+		p := &pendingFlag{Value: fl.Value}
+		pending[fl.Name] = p
+		fl.Value = p
+	})
+	restore := func() {
+		fs.VisitAll(func(fl *flag.Flag) { fl.Value = pending[fl.Name].Value })
+	}
+	usage := fs.Usage
+	if usage != nil {
+		fs.Usage = func() {
+			restore()
+			usage()
+		}
+	}
+	err := fs.Parse(args)
+	fs.Usage = usage
+	restore()
+	if err != nil {
 		return err
 	}
-	explicit := map[string]bool{}
-	fs.Visit(func(fl *flag.Flag) { explicit[fl.Name] = true })
-	setFromEnv := func(name string) error {
-		if explicit[name] {
-			return nil
-		}
-		key := "SOLARSIM_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
-		if value, ok := os.LookupEnv(key); ok {
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments")
+	}
+
+	set := func(name string) error {
+		if len(pending[name].values) > 0 {
+			for _, value := range pending[name].values {
+				if err := fs.Set(name, value); err != nil {
+					return fmt.Errorf("invalid value for -%s", name)
+				}
+			}
+		} else if value, ok := os.LookupEnv(flagEnv(name)); ok {
 			if err := fs.Set(name, value); err != nil {
-				return fmt.Errorf("invalid value for %s", key)
+				return fmt.Errorf("invalid value for %s", flagEnv(name))
 			}
 		}
 		return nil
 	}
 
-	fleetMode := false
-	if mode := fs.Lookup("mode"); mode != nil {
-		if err := setFromEnv(mode.Name); err != nil {
-			return err
-		}
-		fleetMode = mode.Value.String() == "fleet"
+	if err := set("mode"); err != nil {
+		return err
 	}
-	var envErr error
+	mode := fs.Lookup("mode").Value.String()
+	switch mode {
+	case "rate", "plant", "fleet":
+	default:
+		return fmt.Errorf("invalid -mode %q: want rate, plant or fleet", mode)
+	}
 	fs.VisitAll(func(fl *flag.Flag) {
-		if fl.Name == "mode" || envErr != nil {
+		name := fl.Name
+		if err != nil || name == "mode" {
 			return
 		}
-		if !fleetMode {
-			switch fl.Name {
-			case "plant-ids", "listen", "commands", "fallback-targets",
-				"send-timeout", "failover-after", "probe-interval", "state-file":
-				return
+		_, inEnv := os.LookupEnv(flagEnv(name))
+		if !inEnv && len(pending[name].values) == 0 {
+			return
+		}
+		if allowed := modeFlags[name]; allowed != "" && !strings.Contains(allowed, mode) {
+			err = fmt.Errorf("flag -%s is not used by -mode %s", name, mode)
+			return
+		}
+	})
+	if err == nil {
+		fs.VisitAll(func(fl *flag.Flag) {
+			if err == nil && fl.Name != "mode" {
+				err = set(fl.Name)
+			}
+		})
+	}
+	return err
+}
+
+func printVersion() {
+	revision, modified := "unknown", "unknown"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				revision = setting.Value
+			case "vcs.modified":
+				modified = setting.Value
 			}
 		}
-		envErr = setFromEnv(fl.Name)
-	})
-	return envErr
+	}
+	fmt.Printf("solarsim version=%s revision=%s modified=%s\n", version, revision, modified)
+}
+
+func usageError(err error) {
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(2)
 }
 
 func main() {
 	var cfg config
 	var targetCSV string
-	flag.StringVar(&cfg.mode, "mode", "rate", "simulation mode: rate or plant")
+	var showVersion bool
+	flag.BoolVar(&showVersion, "version", false, "print build version, Git revision and modified status")
+	flag.StringVar(&cfg.mode, "mode", "rate", "simulation mode: rate, plant or fleet")
 	flag.StringVar(&cfg.compress, "compress", "none", "HTTP body encoding: none (raw protobuf) or zstd")
 	flag.StringVar(&targetCSV, "targets", "", "comma-separated ingest base URLs (required unless -dry-run)")
 	flag.StringVar(&cfg.csvPath, "csv", "", "optional external solar CSV path (default: embedded real Plant_1 dataset)")
-	flag.Float64Var(&cfg.wireMBs, "wire-mb-s", 10.0, "target compressed MB/s per target (rate mode)")
-	flag.IntVar(&cfg.plants, "plants", 5000, "simulated solar inverters per interval (plant mode)")
+	flag.Float64Var(&cfg.wireMBs, "wire-mb-s", 0, "HTTP body MB/s per target, after compression if enabled (rate mode)")
+	flag.Float64Var(&cfg.rawMBs, "raw-mb-s", 0, "protobuf MB/s per target before compression (rate mode)")
+	flag.Float64Var(&cfg.eventsS, "events-s", 0, "events/s per target (rate mode)")
+	flag.StringVar(&cfg.profile, "profile", "synth-small", "bulk profile: solar, synth-small or synth-large")
+	flag.StringVar(&cfg.producerID, "producer-id", "", "batch producer ID (default: solarsim-bulk for bulk, solarsim for fleet)")
+	flag.IntVar(&cfg.synthBlobBytes, "synth-blob-bytes", 4096, "payload blob bytes for synth-large (1..65536)")
+	flag.IntVar(&cfg.plants, "plants", 5000, "simulated plant assets per interval (plant mode)")
 	flag.DurationVar(&cfg.interval, "interval", time.Second, "telemetry emission interval (plant mode)")
 	flag.DurationVar(&cfg.warmup, "warmup", 5*time.Second, "warmup duration")
-	flag.DurationVar(&cfg.duration, "duration", 30*time.Second, "measurement duration")
+	flag.DurationVar(&cfg.duration, "duration", 30*time.Second, "measurement duration (0: run until interrupted)")
 	flag.DurationVar(&cfg.grace, "grace", 15*time.Second, "grace period for in-flight HTTP requests")
 	flag.IntVar(&cfg.eventsPerBatch, "events-per-batch", 1000, "events per EventBatch (1..10000)")
 	flag.IntVar(&cfg.assets, "assets", 22, "number of distinct asset IDs")
-	flag.StringVar(&cfg.assetPrefix, "asset-prefix", "solar", "routing_key/asset_id prefix (<prefix>-000001..)")
-	flag.IntVar(&cfg.maxInFlight, "max-in-flight", 64, "max concurrent requests per target")
+	flag.StringVar(&cfg.assetPrefix, "asset-prefix", "bulk", "routing_key/asset_id prefix (<prefix>-000001 in rate, <prefix>-1 in plant)")
+	flag.IntVar(&cfg.maxInFlight, "max-in-flight", 32, "max concurrent requests per target")
 	flag.BoolVar(&cfg.dryRun, "dry-run", false, "generate batches locally and print zstd compression stats without HTTP")
 	flag.IntVar(&cfg.dryRunBatches, "dry-run-batches", 50, "number of batches for -dry-run")
 	var plantIDsRaw string
@@ -114,27 +209,27 @@ func main() {
 	registerDeliveryFlags(flag.CommandLine, &fleetCfg.deliveryConfig)
 	registerCommandFlags(flag.CommandLine, &fleetCfg.commandConfig)
 	if err := parseEnvFlags(flag.CommandLine, os.Args[1:]); err != nil {
-		log.Fatal(err)
+		usageError(err)
 	}
-	intervalSet := false
-	flag.Visit(func(fl *flag.Flag) {
-		if fl.Name == "interval" {
-			intervalSet = true
-		}
-	})
-
-	if cfg.mode != "rate" && cfg.mode != "plant" && cfg.mode != "fleet" {
-		log.Fatalf("invalid -mode %q: want rate, plant or fleet", cfg.mode)
+	if showVersion {
+		printVersion()
+		return
 	}
-	if cfg.mode == "fleet" && cfg.dryRun {
-		fmt.Fprintln(os.Stderr, "-dry-run is not supported with -mode fleet")
-		os.Exit(2)
-	}
+	set := make(map[string]bool)
+	flag.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
 	if cfg.compress != "none" && cfg.compress != "zstd" {
-		log.Fatalf("invalid -compress %q: want none or zstd", cfg.compress)
+		usageError(fmt.Errorf("invalid -compress %q: want none or zstd", cfg.compress))
 	}
-	if cfg.eventsPerBatch < 1 || cfg.eventsPerBatch > 10000 || cfg.assets < 1 {
-		log.Fatal("-events-per-batch must be in 1..10000 and -assets >= 1")
+	if set["producer-id"] && strings.TrimSpace(cfg.producerID) == "" {
+		usageError(fmt.Errorf("-producer-id must be nonempty"))
+	}
+	if cfg.mode != "fleet" {
+		if !set["producer-id"] {
+			cfg.producerID = "solarsim-bulk"
+		}
+		if err := validateBulk(&cfg, set); err != nil {
+			usageError(err)
+		}
 	}
 	tgts, err := parseTargets(targetCSV)
 	if err != nil {
@@ -146,17 +241,16 @@ func main() {
 	cfg.targets = tgts
 
 	if cfg.mode == "fleet" {
-		if !intervalSet {
+		if !set["interval"] {
 			cfg.interval = 5 * time.Second
 		}
 		fleetCfg.targets, fleetCfg.interval = cfg.targets, cfg.interval
-		fleetCfg.csvPath, fleetCfg.compress, fleetCfg.producerID = cfg.csvPath, cfg.compress, "solarsim"
+		fleetCfg.compress, fleetCfg.producerID = cfg.compress, cfg.producerID
+		if !set["producer-id"] {
+			fleetCfg.producerID = "solarsim"
+		}
 		if err := parseFleetFlags(&fleetCfg, plantIDsRaw); err != nil {
-			// Preserve the CLI's CSV error precedence when both inputs are invalid.
-			if _, csvErr := loadReadings(cfg.csvPath); csvErr != nil {
-				log.Fatal(csvErr)
-			}
-			log.Fatal(err)
+			usageError(err)
 		}
 		err = runFleet(context.Background(), fleetCfg)
 		if err != nil {

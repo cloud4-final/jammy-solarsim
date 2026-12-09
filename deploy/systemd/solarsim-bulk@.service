@@ -1,0 +1,10 @@
+[Unit]
+Description=JAMMY solarsim bulk load (%i)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/solarsim/bulk-%i.env
+ExecStart=%h/solarsim/solarsim -duration 0
+Nice=10
+CPUQuota=150%
+Restart=no

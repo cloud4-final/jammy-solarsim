@@ -15,9 +15,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)"
+      - run: shellcheck deploy/install.sh deploy/test-install.sh
       - run: go vet ./...
       - run: go test -race ./...
       - run: make dist
+      - run: bash deploy/test-install.sh dist/solarsim-linux-amd64
       - uses: actions/upload-artifact@v4
         with:
           name: solarsim-linux-amd64
