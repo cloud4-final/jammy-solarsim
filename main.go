@@ -53,6 +53,8 @@ var modeFlags = map[string]string{
 	"csv": "rate plant", "duration": "rate plant", "warmup": "rate plant",
 	"grace": "rate plant", "max-in-flight": "rate plant", "dry-run": "rate plant",
 	"dry-run-batches": "rate plant", "synth-blob-bytes": "rate plant",
+	"batch-attempts-jsonl": "rate plant",
+
 	"plant-ids": "fleet", "plant-capacity-kw": "fleet", "plant-lat": "fleet", "plant-lon": "fleet",
 	"weather-seed": "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
 	"fallback-targets": "fleet", "send-timeout": "fleet", "failover-after": "fleet", "probe-interval": "fleet",
@@ -202,6 +204,7 @@ func main() {
 	flag.IntVar(&cfg.maxInFlight, "max-in-flight", 32, "max concurrent requests per target")
 	flag.BoolVar(&cfg.dryRun, "dry-run", false, "generate batches locally and print zstd compression stats without HTTP")
 	flag.IntVar(&cfg.dryRunBatches, "dry-run-batches", 50, "number of batches for -dry-run")
+	flag.StringVar(&cfg.batchAttemptsJSONL, "batch-attempts-jsonl", "", "append live bulk HTTP attempts to a JSONL file")
 	var plantIDsRaw string
 	var fleetCfg fleetConfig
 	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")

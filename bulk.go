@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -55,6 +56,8 @@ type config struct {
 	maxInFlight    int
 	dryRun         bool
 	dryRunBatches  int
+
+	batchAttemptsJSONL string
 }
 
 type sample struct {
@@ -420,35 +423,53 @@ func newBatchRequest(ctx context.Context, baseURL, compress string, wire []byte)
 	return req, nil
 }
 
-func sendBatch(ctx context.Context, client *http.Client, baseURL, batchID, compress string, rawLen int, wire []byte) sample {
+func sendBatch(ctx context.Context, client *http.Client, baseURL, batchID, compress string, rawLen int, wire []byte, attempt *batchAttempt) sample {
 	started := time.Now()
 	s := sample{rawBytes: rawLen, wireBytes: len(wire)}
 	req, err := newBatchRequest(ctx, baseURL, compress, wire)
 	if err != nil {
 		s.durationMS = float64(time.Since(started)) / float64(time.Millisecond)
+		if attempt != nil {
+			attempt.SendStartedAt = started.UTC()
+			attempt.TransportFailure = "request_error"
+		}
 		return s
+	}
+	if attempt != nil {
+		attempt.SendStartedAt = time.Now().UTC()
 	}
 	resp, err := client.Do(req)
 	s.durationMS = float64(time.Since(started)) / float64(time.Millisecond)
 	if err != nil {
+		if attempt != nil {
+			attempt.recordTransportFailure(err)
+		}
 		return s
 	}
 	defer resp.Body.Close()
 	s.status = resp.StatusCode
+	body := io.Reader(resp.Body)
+	var tracked *attemptResponseBody
+	if attempt != nil {
+		attempt.HTTPStatus = resp.StatusCode
+		tracked = &attemptResponseBody{Reader: body}
+		body = tracked
+	}
 	if resp.StatusCode == http.StatusAccepted {
-		var receipt struct {
-			BatchID   string `json:"batch_id"`
-			Accepted  int    `json:"accepted"`
-			Rejected  int    `json:"rejected"`
-			Duplicate bool   `json:"duplicate"`
-		}
-		if json.NewDecoder(resp.Body).Decode(&receipt) == nil && receipt.BatchID == batchID {
+		var receipt batchReceipt
+		if json.NewDecoder(body).Decode(&receipt) == nil && receipt.BatchID == batchID {
 			s.accepted = receipt.Accepted
 			s.rejected = receipt.Rejected
 			s.duplicate = receipt.Duplicate
+			if attempt != nil {
+				attempt.Receipt = &receipt
+			}
 		}
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, body)
+	if tracked != nil && tracked.err != nil {
+		attempt.recordTransportFailure(tracked.err)
+	}
 	return s
 }
 
@@ -608,10 +629,23 @@ func (b *bulkStats) snapshot(elapsed time.Duration) summary {
 	return out
 }
 
-func runLive(ctx context.Context, readings []reading, cfg config) (*summary, error) {
+func runLive(ctx context.Context, readings []reading, cfg config) (result *summary, runErr error) {
 	src, err := newBulkSource(readings, cfg)
 	if err != nil {
 		return nil, err
+	}
+	var attempts *batchAttemptLog
+	if cfg.batchAttemptsJSONL != "" {
+		attempts, err = openBatchAttemptLog(cfg.batchAttemptsJSONL)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err := attempts.close(); err != nil {
+				result = nil
+				runErr = errors.Join(runErr, err)
+			}
+		}()
 	}
 	nonce := randHex(4)
 	tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -693,7 +727,18 @@ func runLive(ctx context.Context, readings []reading, cfg config) (*summary, err
 							case <-scheduleCtx.Done():
 							}
 						}
-						s := sendBatch(reqCtx, client, plan.url, bid, cfg.compress, raw, wire)
+						var attempt *batchAttempt
+						if attempts != nil {
+							attempt = &batchAttempt{BatchID: bid, TargetIndex: i + 1, Measured: ticket.measure}
+						}
+						s := sendBatch(reqCtx, client, plan.url, bid, cfg.compress, raw, wire, attempt)
+						if attempt != nil {
+							if err := attempts.write(*attempt); err != nil {
+								fail(err)
+								cancelRequests()
+								return
+							}
+						}
 						if ticket.measure {
 							stats.record(plan.url, s, ticket.events)
 						}
