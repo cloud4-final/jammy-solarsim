@@ -192,6 +192,22 @@ func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("command status: %d", resp.StatusCode)
 	}
+	sawRampMid := false
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		val := scrapeMetric(t, "http://"+address+"/metrics", "jammy_solarsim_plant_curtailment_kw", ids[3])
+		if val > 0.01 && val < 6.99 {
+			sawRampMid = true
+			break
+		}
+		if val >= 6.99 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !sawRampMid {
+		t.Fatalf("never observed intermediate ramp value in plant_curtailment_kw for %s", ids[3])
+	}
 	for {
 		batch := nextBatch()
 		if got, want := eventKW(t, batch, ids[0]), available(batch, 0); math.Abs(got-want) > tolerance {
@@ -206,4 +222,184 @@ func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
 			return
 		}
 	}
+}
+
+func scrapeMetric(t *testing.T, url, name, assetID string) float64 {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := name + `{asset_id="` + assetID + `"} `
+	for _, line := range strings.Split(string(body), "\n") {
+		if strings.HasPrefix(line, prefix) {
+			val, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, prefix)), 64)
+			if err != nil {
+				t.Fatalf("parse metric %q: %v", line, err)
+			}
+			return val
+		}
+	}
+	return 0
+}
+
+func startFleetCLIProcess(t *testing.T, extraArgs ...string) (address string, cleanup func()) {
+	t.Helper()
+	ingest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		ingest.Close()
+		t.Fatal(err)
+	}
+	address = ln.Addr().String()
+	ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	args := append([]string{
+		"-test.run=^TestFleetCLIProcess$", "--",
+		"-mode", "fleet",
+		"-plant-ids", "plant-test-01,plant-test-02,plant-test-03,pv-smoke-01",
+		"-plant-capacity-kw", "20,20,20,100",
+		"-targets", ingest.URL,
+		"-listen", address,
+		"-interval", "25ms",
+		"-commands=true",
+	}, extraArgs...)
+	process := exec.CommandContext(ctx, os.Args[0], args...)
+	process.Env = append(os.Environ(), "SOLARSIM_TEST_CLI_PROCESS=1")
+	var output bytes.Buffer
+	process.Stdout, process.Stderr = &output, &output
+	if err := process.Start(); err != nil {
+		cancel()
+		ingest.Close()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = process.Wait()
+		close(done)
+	}()
+	readyDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(readyDeadline) {
+		resp, err := http.Get("http://" + address + "/livez")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return address, func() {
+					cancel()
+					<-done
+					ingest.Close()
+				}
+			}
+		}
+		select {
+		case <-done:
+			cancel()
+			ingest.Close()
+			t.Fatalf("fleet process exited early: %s", output.String())
+		default:
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	cancel()
+	<-done
+	ingest.Close()
+	t.Fatalf("fleet process did not become ready: %s", output.String())
+	return "", nil
+}
+
+func TestFleetCLICurtailmentRampModes(t *testing.T) {
+	t.Run("default_10pct_ramp", func(t *testing.T) {
+		addr, cleanup := startFleetCLIProcess(t)
+		defer cleanup()
+		resp, err := http.Post("http://"+addr+"/v1/commands", "application/json",
+			strings.NewReader(cmd("ramp-def", "pv-smoke-01", 1, "20", time.Now().Add(time.Minute))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("command status: %d", resp.StatusCode)
+		}
+		sawMid, sawFull := false, false
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			val := scrapeMetric(t, "http://"+addr+"/metrics", "jammy_solarsim_plant_curtailment_kw", "pv-smoke-01")
+			if val > 0.1 && val < 19.9 {
+				sawMid = true
+			}
+			if math.Abs(val-20) < 0.01 {
+				sawFull = true
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !sawMid || !sawFull {
+			t.Fatalf("expected intermediate ramp and 20 kW target, got sawMid=%v sawFull=%v", sawMid, sawFull)
+		}
+	})
+
+	t.Run("immediate_zero_ramp", func(t *testing.T) {
+		addr, cleanup := startFleetCLIProcess(t, "-curtail-ramp-pct-s", "0")
+		defer cleanup()
+		resp, err := http.Post("http://"+addr+"/v1/commands", "application/json",
+			strings.NewReader(cmd("ramp-zero", "pv-smoke-01", 1, "20", time.Now().Add(time.Minute))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("command status: %d", resp.StatusCode)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			val := scrapeMetric(t, "http://"+addr+"/metrics", "jammy_solarsim_plant_curtailment_kw", "pv-smoke-01")
+			if val > 0 {
+				if math.Abs(val-20) > 0.01 {
+					t.Fatalf("immediate mode observed intermediate value %v, want 20", val)
+				}
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("immediate mode never reached 20 kW")
+	})
+
+	t.Run("curtail_delay", func(t *testing.T) {
+		addr, cleanup := startFleetCLIProcess(t, "-curtail-delay", "300ms")
+		defer cleanup()
+		sentAt := time.Now()
+		resp, err := http.Post("http://"+addr+"/v1/commands", "application/json",
+			strings.NewReader(cmd("ramp-delay", "pv-smoke-01", 1, "20", time.Now().Add(time.Minute))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("command status: %d", resp.StatusCode)
+		}
+		for time.Since(sentAt) < 150*time.Millisecond {
+			val := scrapeMetric(t, "http://"+addr+"/metrics", "jammy_solarsim_plant_curtailment_kw", "pv-smoke-01")
+			if val > 0 {
+				t.Fatalf("curtailment started before delay elapsed: %v at %v", val, time.Since(sentAt))
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			val := scrapeMetric(t, "http://"+addr+"/metrics", "jammy_solarsim_plant_curtailment_kw", "pv-smoke-01")
+			if val > 0.5 {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("curtailment did not start after delay")
+	})
 }

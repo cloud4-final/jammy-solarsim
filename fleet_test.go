@@ -265,7 +265,7 @@ func TestUnknownAssetReturns404WithoutState(t *testing.T) {
 func TestCurtailmentRampAndRelease(t *testing.T) {
 	c := newClock()
 	f := newFleet(testIDs, c.now)
-	f.configure(commandConfig{})
+	f.configure(commandConfig{}, nil)
 	until := c.now().Add(20 * time.Second)
 
 	if code, _ := post(t, f, cmdInst("c1", "i1", "plant-test-01", 1, "10.000", until)); code != 200 {
@@ -311,7 +311,7 @@ func TestCurtailmentDelayAndImmediateFlag(t *testing.T) {
 	if err := fs.Parse([]string{"-curtail-ramp-pct-s", "10", "-curtail-delay", "2s"}); err != nil {
 		t.Fatal(err)
 	}
-	f.configure(cfg)
+	f.configure(cfg, nil)
 	until := c.now().Add(30 * time.Second)
 	post(t, f, cmdInst("c1", "i1", "plant-test-01", 1, "6.000", until))
 
@@ -331,7 +331,7 @@ func TestCurtailmentDelayAndImmediateFlag(t *testing.T) {
 	if err := fs2.Parse([]string{"-curtail-ramp-pct-s", "0"}); err != nil {
 		t.Fatal(err)
 	}
-	f.configure(cfg2)
+	f.configure(cfg2, nil)
 	post(t, f, cmdInst("c2", "i2", "plant-test-02", 1, "6.000", until))
 	if got := f.outputKW("plant-test-02", 20, c.now()); got != 14 {
 		t.Fatalf("immediate mode: got %v, want 14", got)
@@ -341,7 +341,7 @@ func TestCurtailmentDelayAndImmediateFlag(t *testing.T) {
 func TestSameInstructionReplacesAndDifferentSums(t *testing.T) {
 	c := newClock()
 	f := newFleet(testIDs, c.now)
-	f.configure(commandConfig{}) // 10 %/s = 2 kW/s
+	f.configure(commandConfig{}, nil) // 10 %/s = 2 kW/s
 	until := c.now().Add(time.Minute)
 
 	post(t, f, cmdInst("c1", "i1", "plant-test-01", 1, "5.000", until))
@@ -402,5 +402,74 @@ func TestMetricsPlantGaugesAndBuildInfo(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("metrics missing %q in:\n%s", want, out)
 		}
+	}
+}
+
+func TestCurtailmentPerPlantCapacityRampAndRelease(t *testing.T) {
+	c := newClock()
+	f := newFleet(testIDs, c.now)
+	f.configure(commandConfig{}, []solarPlant{
+		{capacityKW: 20},
+		{capacityKW: 20},
+		{capacityKW: 100},
+	})
+	until := c.now().Add(20 * time.Second)
+	if code, _ := post(t, f, cmdInst("c1", "i1", testIDs[0], 1, "10.000", until)); code != 200 {
+		t.Fatalf("post 20kW plant failed: %d", code)
+	}
+	if code, _ := post(t, f, cmdInst("c2", "i1", testIDs[2], 1, "50.000", until)); code != 200 {
+		t.Fatalf("post 100kW plant failed: %d", code)
+	}
+
+	c.add(1 * time.Second) // 20kW: 2 kW/s -> 2 kW; 100kW: 10 kW/s -> 10 kW
+	if got := f.outputKW(testIDs[0], 20, c.now()); math.Abs(got-18) > 1e-9 {
+		t.Fatalf("20kW plant at +1s: got %v, want 18", got)
+	}
+	if got := f.outputKW(testIDs[2], 100, c.now()); math.Abs(got-90) > 1e-9 {
+		t.Fatalf("100kW plant at +1s: got %v, want 90", got)
+	}
+
+	c.add(2 * time.Second) // +3s: 6 kW / 30 kW
+	if got := f.outputKW(testIDs[0], 20, c.now()); math.Abs(got-14) > 1e-9 {
+		t.Fatalf("20kW plant at +3s: got %v, want 14", got)
+	}
+	if got := f.outputKW(testIDs[2], 100, c.now()); math.Abs(got-70) > 1e-9 {
+		t.Fatalf("100kW plant at +3s: got %v, want 70", got)
+	}
+
+	c.add(18 * time.Second) // valid_until + 1s: 8 kW / 40 kW
+	if got := f.outputKW(testIDs[0], 20, c.now()); math.Abs(got-12) > 1e-9 {
+		t.Fatalf("20kW plant at valid_until+1s: got %v, want 12", got)
+	}
+	if got := f.outputKW(testIDs[2], 100, c.now()); math.Abs(got-60) > 1e-9 {
+		t.Fatalf("100kW plant at valid_until+1s: got %v, want 60", got)
+	}
+
+	c.add(4 * time.Second) // valid_until + 5s: fully released
+	if got := f.outputKW(testIDs[0], 20, c.now()); math.Abs(got-20) > 1e-9 {
+		t.Fatalf("20kW plant at valid_until+5s: got %v, want 20", got)
+	}
+	if got := f.outputKW(testIDs[2], 100, c.now()); math.Abs(got-100) > 1e-9 {
+		t.Fatalf("100kW plant at valid_until+5s: got %v, want 100", got)
+	}
+}
+
+func TestCurtailmentEntryDeletedAfterRelease(t *testing.T) {
+	c := newClock()
+	f := newFleet(testIDs, c.now)
+	f.configure(commandConfig{}, nil)
+	until := c.now().Add(10 * time.Second)
+	if code, _ := post(t, f, cmdInst("c1", "i1", testIDs[0], 1, "10.000", until)); code != 200 {
+		t.Fatalf("post failed: %d", code)
+	}
+	c.add(15 * time.Second) // valid_until + 5s: released to 0
+	if got := f.outputKW(testIDs[0], 20, c.now()); math.Abs(got-20) > 1e-9 {
+		t.Fatalf("after release: got %v, want 20", got)
+	}
+	f.mu.Lock()
+	_, exists := f.curtail[testIDs[0]]
+	f.mu.Unlock()
+	if exists {
+		t.Fatalf("released curtailment entry still present in memory")
 	}
 }

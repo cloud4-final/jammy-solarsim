@@ -14,12 +14,8 @@ type telemetry interface {
 
 type csvTelemetry []reading
 
-func newFleetTelemetry(cfg fleetConfig) (telemetry, error) {
-	model, err := newSolarTelemetry(cfg.modelConfig, len(cfg.ids))
-	if err != nil {
-		return nil, err
-	}
-	return model, nil
+func newFleetTelemetry(cfg fleetConfig) (solarTelemetry, error) {
+	return newSolarTelemetry(cfg.modelConfig, len(cfg.ids))
 }
 
 func (readings csvTelemetry) Reading(i int, id string, seq uint64, _ time.Time) (reading, error) {

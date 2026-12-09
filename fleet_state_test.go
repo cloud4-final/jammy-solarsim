@@ -348,7 +348,7 @@ func TestFleetStateV1Migration(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newFleet(testIDs, c.now)
-	f.configure(commandConfig{}) // ramp enabled, but legacy entry has from=to=6 so immediate
+	f.configure(commandConfig{}, nil) // ramp enabled, but legacy entry has from=to=6 so immediate
 	f.loadState(path)
 
 	if got := f.outputKW("plant-test-01", 20, c.now()); got != 14 {
@@ -369,7 +369,7 @@ func TestFleetStateRampDeterminismAcrossRestart(t *testing.T) {
 	c := newClock()
 	path := filepath.Join(t.TempDir(), "ramp-state.json")
 	f := newFleet(testIDs, c.now)
-	f.configure(commandConfig{}) // 10 %/s = 2 kW/s
+	f.configure(commandConfig{}, nil) // 10 %/s = 2 kW/s
 	f.loadState(path)
 
 	until := c.now().Add(20 * time.Second)
@@ -381,7 +381,7 @@ func TestFleetStateRampDeterminismAcrossRestart(t *testing.T) {
 
 	// Restart mid-ramp.
 	f2 := newFleet(testIDs, c.now)
-	f2.configure(commandConfig{})
+	f2.configure(commandConfig{}, nil)
 	f2.loadState(path)
 	if got := f2.outputKW(testIDs[0], 20, c.now()); math.Abs(got-wantMidRamp) > 1e-9 {
 		t.Fatalf("mid-ramp after restart: got %v, want %v", got, wantMidRamp)
@@ -391,9 +391,36 @@ func TestFleetStateRampDeterminismAcrossRestart(t *testing.T) {
 	c.add(19 * time.Second) // valid_until + 1s -> 8 kW curtailment -> 12 kW output
 	wantMidRelease := f2.outputKW(testIDs[0], 20, c.now())
 	f3 := newFleet(testIDs, c.now)
-	f3.configure(commandConfig{})
+	f3.configure(commandConfig{}, nil)
 	f3.loadState(path)
 	if got := f3.outputKW(testIDs[0], 20, c.now()); math.Abs(got-wantMidRelease) > 1e-9 {
 		t.Fatalf("mid-release after restart: got %v, want %v", got, wantMidRelease)
+	}
+}
+
+func TestFleetStateV1MigrationExcludesExpiredCurtailments(t *testing.T) {
+	c := newClock()
+	path := filepath.Join(t.TempDir(), "v1-expired.json")
+	expiredUntil := c.now().Add(-time.Second).UTC().Format(time.RFC3339)
+	replayUntil := c.now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	v1 := `{"version":1,"max_epoch":{"plant-test-01":4},"results":[{"command_id":"old-c","replay_until":"` + replayUntil + `","code":200,"status":"acked"}],"curtailments":{"plant-test-01":[{"reduction_kw":8,"valid_until":"` + expiredUntil + `"}]}}`
+	if err := os.WriteFile(path, []byte(v1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := newFleet(testIDs, c.now)
+	f.configure(commandConfig{}, nil)
+	f.loadState(path)
+
+	if got := f.outputKW("plant-test-01", 20, c.now()); got != 20 {
+		t.Fatalf("expired v1 curtailment applied: got %v, want 20", got)
+	}
+	if len(f.curtail["plant-test-01"]) != 0 {
+		t.Fatalf("expected no active curtailments, got %+v", f.curtail["plant-test-01"])
+	}
+	if code, _ := post(t, f, cmd("old-c", "plant-test-01", 1, "1", c.now().Add(time.Minute))); code != 200 {
+		t.Fatalf("v1 replay result lost: %d", code)
+	}
+	if code, _ := post(t, f, cmd("stale", "plant-test-01", 3, "1", c.now().Add(time.Minute))); code != 409 {
+		t.Fatalf("v1 max_epoch lost: %d", code)
 	}
 }

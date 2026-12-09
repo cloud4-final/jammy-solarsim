@@ -128,6 +128,9 @@ func (s legacyCommandState) toV2(now time.Time) commandState {
 	n := 0
 	for id, items := range s.Curtailments {
 		for _, item := range items {
+			if !item.Until.After(now) {
+				continue
+			}
 			curtailments[id] = append(curtailments[id], curtailment{
 				InstructionID: fmt.Sprintf("legacy-%d", n),
 				FromKW:        item.KW,
@@ -210,9 +213,9 @@ func (s commandState) valid() bool {
 }
 
 func (f *fleet) activeCurtailmentsFrom(all map[string][]curtailment, now time.Time) map[string][]curtailment {
-	rampKWs := f.rampKWsLocked()
 	active := make(map[string][]curtailment)
 	for id, items := range all {
+		rampKWs := f.rampKWsLocked(id)
 		for _, item := range items {
 			if item.active(now, rampKWs, f.curtailDelay) {
 				active[id] = append(active[id], item)
@@ -242,7 +245,7 @@ func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error
 			epochs[id] = epoch
 		}
 		epochs[c.AssetID] = *c.Epoch
-		rampKWs := f.rampKWsLocked()
+		rampKWs := f.rampKWsLocked(c.AssetID)
 		var fromKW float64
 		kept := active[c.AssetID][:0]
 		for _, item := range active[c.AssetID] {

@@ -83,6 +83,7 @@ type fleet struct {
 	now               func() time.Time
 	ids               []string
 	knownIDs          map[string]bool
+	capacityKW        map[string]float64
 	maxEpoch          map[string]int64
 	results           map[string]storedResult
 	curtail           map[string][]curtailment
@@ -153,7 +154,7 @@ func newFleet(ids []string, now func() time.Time) *fleet {
 	return f
 }
 
-func (f *fleet) configure(c commandConfig) {
+func (f *fleet) configure(c commandConfig, plants []solarPlant) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if c.rampPctS.set {
@@ -166,10 +167,24 @@ func (f *fleet) configure(c commandConfig) {
 	} else {
 		f.curtailDelay = 0
 	}
+	if len(plants) > 0 {
+		if f.capacityKW == nil {
+			f.capacityKW = make(map[string]float64, len(f.ids))
+		}
+		for i, id := range f.ids {
+			if i < len(plants) && plants[i].capacityKW > 0 {
+				f.capacityKW[id] = plants[i].capacityKW
+			}
+		}
+	}
 }
 
-func (f *fleet) rampKWsLocked() float64 {
-	return f.rampPctS / 100.0 * defaultPlantCapacityKW
+func (f *fleet) rampKWsLocked(id string) float64 {
+	capKW := f.capacityKW[id]
+	if capKW <= 0 {
+		capKW = defaultPlantCapacityKW
+	}
+	return f.rampPctS / 100.0 * capKW
 }
 
 func writeStatus(w http.ResponseWriter, code int, status string) {
@@ -287,10 +302,22 @@ func (f *fleet) handleMetrics(w http.ResponseWriter, r *http.Request) {
 func (f *fleet) outputKW(id string, availableKW float64, t time.Time) float64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	rampKWs := f.rampKWsLocked()
+	rampKWs := f.rampKWsLocked(id)
 	var sum float64
-	for _, c := range f.curtail[id] {
-		sum += c.appliedKW(t, rampKWs, f.curtailDelay)
+	items := f.curtail[id]
+	kept := items[:0]
+	for _, c := range items {
+		applied := c.appliedKW(t, rampKWs, f.curtailDelay)
+		sum += applied
+		if t.Before(c.ValidUntil) || applied > 0 {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) > 0 {
+		clear(items[len(kept):])
+		f.curtail[id] = kept
+	} else {
+		delete(f.curtail, id)
 	}
 	out := math.Max(availableKW-sum, 0)
 	if availableKW >= 0 {

@@ -56,6 +56,7 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		defer zw.Close()
 	}
 	f := newFleet(cfg.ids, time.Now)
+	f.configure(cfg.commandConfig, src.plants)
 	f.loadState(cfg.stateFile)
 	f.sender = newFleetSender(cfg, f.now)
 	listeners, err := listenFleet(cfg.listen)
