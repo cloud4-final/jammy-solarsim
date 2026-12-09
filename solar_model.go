@@ -61,7 +61,7 @@ func newSolarTelemetry(c modelConfig, count int) (solarTelemetry, error) {
 	default:
 		return solarTelemetry{}, fmt.Errorf("%w: -sky must be mixed, clear or overcast", errModelConfig)
 	}
-	capacities, err := plantValues("plant-capacity-kw", c.capacityKW, count, math.SmallestNonzeroFloat64, math.MaxFloat64, "positive")
+	capacities, err := plantValues("plant-capacity-kw", c.capacityKW, count, math.SmallestNonzeroFloat64, 100000, "in (0, 100000]")
 	if err != nil {
 		return solarTelemetry{}, err
 	}

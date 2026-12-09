@@ -50,6 +50,8 @@ func TestModelRunRejectsInvalidConfig(t *testing.T) {
 		{"plant-capacity-kw", "20,20,100"}, {"plant-capacity-kw", "0"},
 		{"plant-capacity-kw", "-1"}, {"plant-capacity-kw", "NaN"},
 		{"plant-capacity-kw", "+Inf"}, {"plant-capacity-kw", ""},
+		{"plant-capacity-kw", "100000.00000000001"},
+		{"plant-capacity-kw", "20,100000.00000000001"},
 		{"plant-lat", "32.99"}, {"plant-lat", "39.01"}, {"plant-lat", "35,36,37"},
 		{"plant-lon", "123.99"}, {"plant-lon", "132.01"}, {"plant-lon", "125,126,127"},
 		{"sky", "partly"},
@@ -64,6 +66,17 @@ func TestModelRunRejectsInvalidConfig(t *testing.T) {
 				t.Fatalf("runFleet error = %v, want model configuration error", err)
 			}
 		})
+	}
+}
+
+func TestModelAcceptsCapacityUpperBound(t *testing.T) {
+	cfg := testModelConfig(t, "-plant-capacity-kw", "20,100000")
+	src, err := newSolarTelemetry(cfg, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := src.plants[1].capacityKW; got != 100000 {
+		t.Fatalf("capacity = %g kW, want 100000 kW", got)
 	}
 }
 
