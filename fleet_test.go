@@ -1,8 +1,12 @@
 package main
 
 import (
+	"flag"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,8 +37,17 @@ func post(t *testing.T, f *fleet, body string) (int, string) {
 }
 
 func cmd(id, asset string, epoch int, kw string, until time.Time) string {
-	return `{"command_id":"` + id + `","instruction_id":"i1","asset_id":"` + asset + `","reduction_kw":"` + kw +
+	return cmdInst(id, "i1", asset, epoch, kw, until)
+}
+
+func cmdInst(id, inst, asset string, epoch int, kw string, until time.Time) string {
+	return `{"command_id":"` + id + `","instruction_id":"` + inst + `","asset_id":"` + asset + `","reduction_kw":"` + kw +
 		`","generation":1,"epoch":` + strconv.Itoa(epoch) + `,"valid_until":"` + until.UTC().Format(time.RFC3339) + `"}`
+}
+
+func cmdGen(id, inst, asset string, gen, epoch int, kw string, until time.Time) string {
+	return `{"command_id":"` + id + `","instruction_id":"` + inst + `","asset_id":"` + asset + `","reduction_kw":"` + kw +
+		`","generation":` + strconv.Itoa(gen) + `,"epoch":` + strconv.Itoa(epoch) + `,"valid_until":"` + until.UTC().Format(time.RFC3339) + `"}`
 }
 
 const fleetTestCSV = "testdata/fleet_test.csv"
@@ -140,12 +153,12 @@ func TestTwoCommandsSumAndClampAtZero(t *testing.T) {
 	c := newClock()
 	f := newFleet(testIDs, c.now)
 	until := c.now().Add(time.Hour)
-	post(t, f, cmd("c1", "plant-test-01", 1, "3.000", until))
-	post(t, f, cmd("c2", "plant-test-01", 2, "4.000", until))
+	post(t, f, cmdInst("c1", "i1", "plant-test-01", 1, "3.000", until))
+	post(t, f, cmdInst("c2", "i2", "plant-test-01", 2, "4.000", until))
 	if got := f.outputKW("plant-test-01", 12, c.now()); got != 5 {
 		t.Fatalf("12 - 3 - 4 = %v, want 5", got)
 	}
-	post(t, f, cmd("c3", "plant-test-01", 3, "50.000", until))
+	post(t, f, cmdInst("c3", "i3", "plant-test-01", 3, "50.000", until))
 	if got := f.outputKW("plant-test-01", 12, c.now()); got != 0 {
 		t.Fatalf("reduction above base must clamp to 0, got %v", got)
 	}
@@ -220,6 +233,174 @@ func TestParseIDs(t *testing.T) {
 	for _, bad := range []string{"", "a,,b", "a,a"} {
 		if _, err := parseIDs(bad); err == nil {
 			t.Errorf("parseIDs(%q) must fail", bad)
+		}
+	}
+}
+
+func TestUnknownAssetReturns404WithoutState(t *testing.T) {
+	c := newClock()
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	f := newFleet(testIDs, c.now)
+	f.loadState(statePath)
+	until := c.now().Add(time.Minute)
+
+	if code, body := post(t, f, cmd("u1", "unknown-plant", 5, "3.000", until)); code != http.StatusNotFound || body != `{"status":"unknown_asset"}` {
+		t.Fatalf("unknown asset: got %d %s, want 404 unknown_asset", code, body)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("state file must not be written for unknown asset, stat err=%v", err)
+	}
+	rec := httptest.NewRecorder()
+	f.handleState(rec, httptest.NewRequest(http.MethodGet, "/v1/state", nil))
+	if strings.Contains(rec.Body.String(), "unknown-plant") {
+		t.Fatalf("/v1/state leaked unknown asset: %s", rec.Body.String())
+	}
+	mrec := httptest.NewRecorder()
+	f.handleMetrics(mrec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(mrec.Body.String(), `jammy_plantsim_commands_total{result="unknown_asset"} 1`) {
+		t.Fatalf("metrics missing unknown_asset count:\n%s", mrec.Body.String())
+	}
+}
+
+func TestCurtailmentRampAndRelease(t *testing.T) {
+	c := newClock()
+	f := newFleet(testIDs, c.now)
+	f.configure(commandConfig{})
+	until := c.now().Add(20 * time.Second)
+
+	if code, _ := post(t, f, cmdInst("c1", "i1", "plant-test-01", 1, "10.000", until)); code != 200 {
+		t.Fatalf("post failed: %d", code)
+	}
+	if got := f.outputKW("plant-test-01", 20, c.now()); got != 20 {
+		t.Fatalf("at t+0s: got %v, want 20", got)
+	}
+	c.add(500 * time.Millisecond)
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-19) > 1e-9 {
+		t.Fatalf("at t+0.5s: got %v, want 19 (1 kW curtailment)", got)
+	}
+	c.add(4500 * time.Millisecond)
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-10) > 1e-9 {
+		t.Fatalf("at t+5s: got %v, want 10 (10 kW curtailment)", got)
+	}
+	// Output is clamped to [0, availableKW] even when curtailment > availableKW.
+	if got := f.outputKW("plant-test-01", 4, c.now()); got != 0 {
+		t.Fatalf("clamp to 0: got %v, want 0", got)
+	}
+	// Release after valid_until at the same 2 kW/s rate.
+	c.add(15*time.Second + 500*time.Millisecond) // valid_until + 0.5s
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-11) > 1e-9 {
+		t.Fatalf("at valid_until+0.5s: got %v, want 11 (9 kW curtailment)", got)
+	}
+	c.add(4500 * time.Millisecond) // valid_until + 5s
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-20) > 1e-9 {
+		t.Fatalf("at valid_until+5s: got %v, want 20 (0 kW curtailment)", got)
+	}
+	srec := httptest.NewRecorder()
+	f.handleState(srec, httptest.NewRequest(http.MethodGet, "/v1/state", nil))
+	if strings.Contains(srec.Body.String(), `"i1"`) {
+		t.Fatalf("released entry still in /v1/state: %s", srec.Body.String())
+	}
+}
+
+func TestCurtailmentDelayAndImmediateFlag(t *testing.T) {
+	c := newClock()
+	f := newFleet(testIDs, c.now)
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	var cfg commandConfig
+	registerCommandFlags(fs, &cfg)
+	if err := fs.Parse([]string{"-curtail-ramp-pct-s", "10", "-curtail-delay", "2s"}); err != nil {
+		t.Fatal(err)
+	}
+	f.configure(cfg)
+	until := c.now().Add(30 * time.Second)
+	post(t, f, cmdInst("c1", "i1", "plant-test-01", 1, "6.000", until))
+
+	c.add(1500 * time.Millisecond)
+	if got := f.outputKW("plant-test-01", 20, c.now()); got != 20 {
+		t.Fatalf("during delay: got %v, want 20", got)
+	}
+	c.add(1500 * time.Millisecond) // 1s after delay -> 2 kW curtailment
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-18) > 1e-9 {
+		t.Fatalf("1s after delay: got %v, want 18", got)
+	}
+
+	// Explicit -curtail-ramp-pct-s 0 means immediate.
+	fs2 := flag.NewFlagSet("test2", flag.ContinueOnError)
+	var cfg2 commandConfig
+	registerCommandFlags(fs2, &cfg2)
+	if err := fs2.Parse([]string{"-curtail-ramp-pct-s", "0"}); err != nil {
+		t.Fatal(err)
+	}
+	f.configure(cfg2)
+	post(t, f, cmdInst("c2", "i2", "plant-test-02", 1, "6.000", until))
+	if got := f.outputKW("plant-test-02", 20, c.now()); got != 14 {
+		t.Fatalf("immediate mode: got %v, want 14", got)
+	}
+}
+
+func TestSameInstructionReplacesAndDifferentSums(t *testing.T) {
+	c := newClock()
+	f := newFleet(testIDs, c.now)
+	f.configure(commandConfig{}) // 10 %/s = 2 kW/s
+	until := c.now().Add(time.Minute)
+
+	post(t, f, cmdInst("c1", "i1", "plant-test-01", 1, "5.000", until))
+	c.add(5 * time.Second) // i1 at 5 kW
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-15) > 1e-9 {
+		t.Fatalf("after 5s: got %v, want 15", got)
+	}
+	// Replace i1 with 8 kW (total becomes 8 kW, not 13 kW).
+	post(t, f, cmdInst("c2", "i1", "plant-test-01", 2, "8.000", until))
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-15) > 1e-9 {
+		t.Fatalf("immediately after replace: got %v, want 15 (from_kw=5)", got)
+	}
+	c.add(2 * time.Second) // 5 + 2*2 = 9 -> clamped to 8 kW
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-12) > 1e-9 {
+		t.Fatalf("after replacement ramp: got %v, want 12 (8 kW curtailment)", got)
+	}
+	// Different instruction i2 adds 5 kW -> 8 + 5 = 13 kW.
+	post(t, f, cmdInst("c3", "i2", "plant-test-01", 3, "5.000", until))
+	c.add(5 * time.Second)
+	if got := f.outputKW("plant-test-01", 20, c.now()); math.Abs(got-7) > 1e-9 {
+		t.Fatalf("sum of two instructions: got %v, want 7 (13 kW curtailment)", got)
+	}
+}
+
+func TestGenerationOrderIgnored(t *testing.T) {
+	c := newClock()
+	f := newFleet(testIDs, c.now)
+	until := c.now().Add(time.Minute)
+	for i, gen := range []int{1, 2, 1} {
+		code, body := post(t, f, cmdGen("g"+strconv.Itoa(i), "i1", "plant-test-01", gen, i+1, "2.000", until))
+		if code != 200 || body != `{"status":"acked"}` {
+			t.Fatalf("gen %d: got %d %s, want 200 acked", gen, code, body)
+		}
+	}
+}
+
+func TestMetricsPlantGaugesAndBuildInfo(t *testing.T) {
+	c := newClock()
+	f := newFleet(testIDs, c.now)
+	until := c.now().Add(time.Minute)
+	post(t, f, cmd("c1", "plant-test-01", 1, "3.000", until))
+	post(t, f, cmd("c2", "unknown", 1, "1.000", until))
+	post(t, f, `{bad`)
+	f.outputKW("plant-test-01", 12, c.now())
+
+	rec := httptest.NewRecorder()
+	f.handleMetrics(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	out := rec.Body.String()
+	for _, want := range []string{
+		`jammy_plantsim_commands_total{result="acked"} 1`,
+		`jammy_plantsim_commands_total{result="unknown_asset"} 1`,
+		`jammy_plantsim_commands_total{result="invalid"} 1`,
+		`jammy_solarsim_plant_available_kw{asset_id="plant-test-01"} 12`,
+		`jammy_solarsim_plant_output_kw{asset_id="plant-test-01"} 9`,
+		`jammy_solarsim_plant_curtailment_kw{asset_id="plant-test-01"} 3`,
+		`jammy_solarsim_build_info{version="`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics missing %q in:\n%s", want, out)
 		}
 	}
 }

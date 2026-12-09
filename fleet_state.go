@@ -31,29 +31,135 @@ type commandState struct {
 	Curtailments map[string][]curtailment `json:"curtailments"`
 }
 
+type legacyCurtailment struct {
+	KW    float64   `json:"reduction_kw"`
+	Until time.Time `json:"valid_until"`
+}
+
+type legacyCommandState struct {
+	Version      int                            `json:"version"`
+	MaxEpoch     map[string]int64               `json:"max_epoch"`
+	Results      []storedResult                 `json:"results"`
+	Curtailments map[string][]legacyCurtailment `json:"curtailments"`
+}
+
 type pendingCommandState struct {
 	snapshot commandState
 	result   storedResult
 }
 
 func (f *fleet) loadState(path string) {
+	if err := f.tryLoadState(path); err != nil {
+		fmt.Fprintf(os.Stderr, "fleet state file %s unreadable: %v; move it aside to start empty\n", path, err)
+		os.Exit(1)
+	}
+}
+
+func (f *fleet) tryLoadState(path string) error {
 	f.stateFile = path
 	if path == "" {
-		return
+		return nil
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		log.Printf("fleet state starts empty: %v", err)
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			log.Printf("fleet state starts empty: %v", err)
+			return nil
+		}
+		return err
 	}
-	var state commandState
-	if err := json.Unmarshal(raw, &state); err != nil || !state.valid() {
-		log.Print("fleet state starts empty: invalid state file")
-		return
+	state, err := parseCommandState(raw, f.now())
+	if err != nil {
+		return err
 	}
 	f.restoreState(state)
 	// A visible file may come from a rename whose directory sync failed.
 	f.pendingState = &pendingCommandState{}
+	return nil
+}
+
+func parseCommandState(raw []byte, now time.Time) (commandState, error) {
+	var hdr struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &hdr); err != nil {
+		return commandState{}, err
+	}
+	switch hdr.Version {
+	case 1:
+		var legacy legacyCommandState
+		if err := json.Unmarshal(raw, &legacy); err != nil {
+			return commandState{}, err
+		}
+		if !legacy.valid() {
+			return commandState{}, errors.New("invalid v1 state")
+		}
+		return legacy.toV2(now), nil
+	case 2:
+		var state commandState
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return commandState{}, err
+		}
+		if !state.valid() {
+			return commandState{}, errors.New("invalid state")
+		}
+		return state, nil
+	default:
+		return commandState{}, fmt.Errorf("unsupported state version %d", hdr.Version)
+	}
+}
+
+func (s legacyCommandState) valid() bool {
+	if s.Version != 1 || !validCommonState(s.MaxEpoch, s.Results) {
+		return false
+	}
+	for _, items := range s.Curtailments {
+		for _, item := range items {
+			if item.KW < 0 || item.Until.IsZero() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s legacyCommandState) toV2(now time.Time) commandState {
+	curtailments := make(map[string][]curtailment, len(s.Curtailments))
+	n := 0
+	for id, items := range s.Curtailments {
+		for _, item := range items {
+			curtailments[id] = append(curtailments[id], curtailment{
+				InstructionID: fmt.Sprintf("legacy-%d", n),
+				FromKW:        item.KW,
+				ToKW:          item.KW,
+				Start:         now,
+				ValidUntil:    item.Until,
+			})
+			n++
+		}
+	}
+	return commandState{
+		Version:      2,
+		MaxEpoch:     s.MaxEpoch,
+		Results:      s.Results,
+		Curtailments: curtailments,
+	}
+}
+
+func validCommonState(maxEpoch map[string]int64, results []storedResult) bool {
+	for _, epoch := range maxEpoch {
+		if epoch < 0 {
+			return false
+		}
+	}
+	seen := make(map[string]bool, len(results))
+	for _, result := range results {
+		if result.ID == "" || seen[result.ID] || (result.cmdResult != (cmdResult{200, "acked"}) && result.cmdResult != (cmdResult{409, "stale_epoch"})) {
+			return false
+		}
+		seen[result.ID] = true
+	}
+	return true
 }
 
 // Older snapshots did not include result deadlines. Retain their results
@@ -65,10 +171,10 @@ func (f *fleet) restoreState(state commandState) {
 	if f.maxEpoch == nil {
 		f.maxEpoch = make(map[string]int64)
 	}
-	f.curtail = activeCurtailments(state.Curtailments, now)
+	f.curtail = f.activeCurtailmentsFrom(state.Curtailments, now)
 	for _, items := range state.Curtailments {
 		for _, item := range items {
-			if deadline := item.Until.Add(commandReplayGrace); deadline.After(legacyUntil) {
+			if deadline := item.ValidUntil.Add(commandReplayGrace); deadline.After(legacyUntil) {
 				legacyUntil = deadline
 			}
 		}
@@ -87,36 +193,28 @@ func (f *fleet) restoreState(state commandState) {
 }
 
 func (s commandState) valid() bool {
-	if s.Version != 1 {
+	if s.Version != 2 || !validCommonState(s.MaxEpoch, s.Results) {
 		return false
 	}
-	for _, epoch := range s.MaxEpoch {
-		if epoch < 0 {
-			return false
-		}
-	}
-	seen := make(map[string]bool, len(s.Results))
-	for _, result := range s.Results {
-		if result.ID == "" || seen[result.ID] || (result.cmdResult != (cmdResult{200, "acked"}) && result.cmdResult != (cmdResult{409, "stale_epoch"})) {
-			return false
-		}
-		seen[result.ID] = true
-	}
 	for _, items := range s.Curtailments {
+		seenInst := make(map[string]bool, len(items))
 		for _, item := range items {
-			if item.KW < 0 || item.Until.IsZero() {
+			if item.InstructionID == "" || seenInst[item.InstructionID] ||
+				item.FromKW < 0 || item.ToKW < 0 || item.Start.IsZero() || item.ValidUntil.IsZero() {
 				return false
 			}
+			seenInst[item.InstructionID] = true
 		}
 	}
 	return true
 }
 
-func activeCurtailments(all map[string][]curtailment, now time.Time) map[string][]curtailment {
+func (f *fleet) activeCurtailmentsFrom(all map[string][]curtailment, now time.Time) map[string][]curtailment {
+	rampKWs := f.rampKWsLocked()
 	active := make(map[string][]curtailment)
 	for id, items := range all {
 		for _, item := range items {
-			if item.Until.After(now) {
+			if item.active(now, rampKWs, f.curtailDelay) {
 				active[id] = append(active[id], item)
 			}
 		}
@@ -137,15 +235,37 @@ func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error
 		return errCommandCapacity
 	}
 	epochs := f.maxEpoch
-	active := activeCurtailments(f.curtail, now)
+	active := f.activeCurtailmentsFrom(f.curtail, now)
 	if res.Code == http.StatusOK {
 		epochs = make(map[string]int64, len(f.maxEpoch)+1)
 		for id, epoch := range f.maxEpoch {
 			epochs[id] = epoch
 		}
 		epochs[c.AssetID] = *c.Epoch
-		if c.ValidUntil.After(now) {
-			active[c.AssetID] = append(active[c.AssetID], curtailment{kw, c.ValidUntil})
+		rampKWs := f.rampKWsLocked()
+		var fromKW float64
+		kept := active[c.AssetID][:0]
+		for _, item := range active[c.AssetID] {
+			if item.InstructionID == c.InstructionID {
+				fromKW = item.appliedKW(now, rampKWs, f.curtailDelay)
+			} else {
+				kept = append(kept, item)
+			}
+		}
+		next := curtailment{
+			InstructionID: c.InstructionID,
+			FromKW:        fromKW,
+			ToKW:          kw,
+			Start:         now,
+			ValidUntil:    c.ValidUntil,
+		}
+		if next.active(now, rampKWs, f.curtailDelay) {
+			kept = append(kept, next)
+		}
+		if len(kept) > 0 {
+			active[c.AssetID] = kept
+		} else {
+			delete(active, c.AssetID)
 		}
 	}
 	result := storedResult{ID: c.CommandID, ReplayUntil: c.ValidUntil.Add(commandReplayGrace), cmdResult: res}
@@ -155,7 +275,7 @@ func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error
 		extra = 1
 	}
 	if f.stateFile != "" {
-		state := commandState{Version: 1, MaxEpoch: epochs, Curtailments: active, Results: make([]storedResult, 0, len(f.resultOrder)+extra)}
+		state := commandState{Version: 2, MaxEpoch: epochs, Curtailments: active, Results: make([]storedResult, 0, len(f.resultOrder)+extra)}
 		for _, id := range f.resultOrder {
 			state.Results = append(state.Results, f.results[id])
 		}
@@ -250,7 +370,7 @@ func (f *fleet) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 	epochs := make(map[string]int64, len(f.ids))
 	curtailments := make(map[string][]curtailment, len(f.ids))
-	active := activeCurtailments(f.curtail, f.now())
+	active := f.activeCurtailmentsFrom(f.curtail, f.now())
 	for _, id := range f.ids {
 		epochs[id] = f.maxEpoch[id]
 		if len(active[id]) > 0 {
