@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -113,16 +115,57 @@ func TestFleetCommandStateProtectsUnexpiredResultsAtCapacity(t *testing.T) {
 	}
 }
 
-func TestFleetCorruptStateStartsEmpty(t *testing.T) {
+func TestFleetCorruptStateExits(t *testing.T) {
+	if path := os.Getenv("SOLARSIM_TEST_CORRUPT_STATE_PATH"); path != "" {
+		c := newClock()
+		f := newFleet(testIDs, c.now)
+		f.loadState(path)
+		return
+	}
 	c := newClock()
-	path := filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(path, []byte(`{"version":1,"max_epoch":{"plant-test-01":99},"results":[{}]}`), 0600); err != nil {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"corrupt_v1": `{"version":1,"max_epoch":{"plant-test-01":99},"results":[{}]}`,
+		"bad_json":   `{not json`,
+		"bad_v2":     `{"version":2,"max_epoch":{"plant-test-01":-1}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, name+".json")
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f := newFleet(testIDs, c.now)
+			if err := f.tryLoadState(path); err == nil {
+				t.Fatalf("expected tryLoadState error for %s", name)
+			}
+		})
+	}
+	// Verify unreadable path error too (directory instead of file).
+	if err := newFleet(testIDs, c.now).tryLoadState(dir); err == nil {
+		t.Fatal("expected tryLoadState error for directory path")
+	}
+
+	// Subprocess check: loadState exits 1 with the documented message.
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte(`{corrupt`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	f := newFleet(testIDs, c.now)
-	f.loadState(path)
-	if code, _ := post(t, f, cmd("first", testIDs[0], 1, "1", c.now().Add(time.Minute))); code != 200 {
-		t.Fatal(code)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFleetCorruptStateExits$")
+	cmd.Env = append(os.Environ(), "SOLARSIM_TEST_CORRUPT_STATE_PATH="+corruptPath)
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !strings.Contains(string(out), "fleet state file "+corruptPath+" unreadable:") ||
+		!strings.Contains(string(out), "; move it aside to start empty") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+	if err == nil {
+		t.Fatal("expected exit 1, got nil")
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		exitErr = ee
+	}
+	if exitErr == nil || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected exit code 1, got %v", err)
 	}
 }
 
@@ -132,9 +175,9 @@ func TestFleetCommandDirectorySyncCanRetry(t *testing.T) {
 	f := newFleet(testIDs, c.now)
 	f.loadState(path)
 	until := c.now().Add(time.Minute)
-	older := cmd("older", testIDs[0], 4, "1", until)
-	pending := cmd("pending", testIDs[0], 5, "2", until)
-	next := cmd("next", testIDs[0], 6, "4", until)
+	older := cmdInst("older", "i1", testIDs[0], 4, "1", until)
+	pending := cmdInst("pending", "i2", testIDs[0], 5, "2", until)
+	next := cmdInst("next", "i3", testIDs[0], 6, "4", until)
 	if code, _ := post(t, f, older); code != 200 {
 		t.Fatal(code)
 	}
@@ -200,7 +243,7 @@ func TestFleetReplayWindowSurvivesWritesAndRestart(t *testing.T) {
 				f.resultOrder = append(f.resultOrder, id)
 				f.results[id] = storedResult{ID: id, ReplayUntil: until.Add(time.Hour), cmdResult: cmdResult{200, "acked"}}
 			}
-			assertPost(cmd("newer", testIDs[0], 2, "1", until), 200, `{"status":"acked"}`)
+			assertPost(cmdInst("newer", "i2", testIDs[0], 2, "1", until), 200, `{"status":"acked"}`)
 			assertPost(original, 200, `{"status":"acked"}`)
 			if got := f.outputKW(testIDs[0], 12, f.now()); got != 9 {
 				t.Fatalf("active command replay reapplied reduction: %v", got)
@@ -293,5 +336,64 @@ func TestFleetPendingResultExpiresBeforeFirstRetry(t *testing.T) {
 	f.syncStateDir = syncCommandStateDir
 	if code, body := post(t, f, cmd("id", testIDs[0], 3, "1", c.now().Add(time.Minute))); code != http.StatusConflict {
 		t.Fatalf("expired ID with stale epoch got %d %s, want 409", code, body)
+	}
+}
+
+func TestFleetStateV1Migration(t *testing.T) {
+	c := newClock()
+	path := filepath.Join(t.TempDir(), "v1.json")
+	until := c.now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	v1 := `{"version":1,"max_epoch":{"plant-test-01":4},"results":[{"command_id":"old-c","replay_until":"` + until + `","code":200,"status":"acked"}],"curtailments":{"plant-test-01":[{"reduction_kw":6,"valid_until":"` + until + `"}]}}`
+	if err := os.WriteFile(path, []byte(v1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := newFleet(testIDs, c.now)
+	f.configure(commandConfig{}) // ramp enabled, but legacy entry has from=to=6 so immediate
+	f.loadState(path)
+
+	if got := f.outputKW("plant-test-01", 20, c.now()); got != 14 {
+		t.Fatalf("migrated v1 curtailment: got %v, want 14", got)
+	}
+	if len(f.curtail["plant-test-01"]) != 1 || !strings.HasPrefix(f.curtail["plant-test-01"][0].InstructionID, "legacy-") {
+		t.Fatalf("expected legacy-<n> instruction_id, got %+v", f.curtail["plant-test-01"])
+	}
+	if code, _ := post(t, f, cmd("old-c", "plant-test-01", 1, "1", c.now().Add(time.Minute))); code != 200 {
+		t.Fatalf("v1 replay result lost: %d", code)
+	}
+	if code, _ := post(t, f, cmd("stale", "plant-test-01", 3, "1", c.now().Add(time.Minute))); code != 409 {
+		t.Fatalf("v1 max_epoch lost: %d", code)
+	}
+}
+
+func TestFleetStateRampDeterminismAcrossRestart(t *testing.T) {
+	c := newClock()
+	path := filepath.Join(t.TempDir(), "ramp-state.json")
+	f := newFleet(testIDs, c.now)
+	f.configure(commandConfig{}) // 10 %/s = 2 kW/s
+	f.loadState(path)
+
+	until := c.now().Add(20 * time.Second)
+	if code, _ := post(t, f, cmdInst("c1", "i1", testIDs[0], 1, "10.000", until)); code != 200 {
+		t.Fatal(code)
+	}
+	c.add(2 * time.Second) // 4 kW curtailment -> 16 kW output
+	wantMidRamp := f.outputKW(testIDs[0], 20, c.now())
+
+	// Restart mid-ramp.
+	f2 := newFleet(testIDs, c.now)
+	f2.configure(commandConfig{})
+	f2.loadState(path)
+	if got := f2.outputKW(testIDs[0], 20, c.now()); math.Abs(got-wantMidRamp) > 1e-9 {
+		t.Fatalf("mid-ramp after restart: got %v, want %v", got, wantMidRamp)
+	}
+
+	// Advance past valid_until into release phase and restart again.
+	c.add(19 * time.Second) // valid_until + 1s -> 8 kW curtailment -> 12 kW output
+	wantMidRelease := f2.outputKW(testIDs[0], 20, c.now())
+	f3 := newFleet(testIDs, c.now)
+	f3.configure(commandConfig{})
+	f3.loadState(path)
+	if got := f3.outputKW(testIDs[0], 20, c.now()); math.Abs(got-wantMidRelease) > 1e-9 {
+		t.Fatalf("mid-release after restart: got %v, want %v", got, wantMidRelease)
 	}
 }
