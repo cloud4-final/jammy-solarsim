@@ -2,32 +2,59 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-func sendFleetBatch(ctx context.Context, client *http.Client, target string, wire []byte) int {
+type deliveryConfig struct {
+	fallback      []string
+	sendTimeout   time.Duration
+	failoverAfter int
+	probeInterval time.Duration
+	fallbackCSV   string
+}
+
+func registerDeliveryFlags(fs *flag.FlagSet, c *deliveryConfig) {
+	fs.StringVar(&c.fallbackCSV, "fallback-targets", "", "comma-separated fallback ingest base URLs (fleet mode)")
+	fs.DurationVar(&c.sendTimeout, "send-timeout", 3*time.Second, "per-target request timeout (fleet mode)")
+	fs.IntVar(&c.failoverAfter, "failover-after", 3, "consecutive failed sends required for every primary URL before failover")
+	fs.DurationVar(&c.probeInterval, "probe-interval", 15*time.Second, "primary probe interval while on fallback")
+}
+
+type sendResult struct {
+	status     int
+	retryAfter time.Duration
+}
+
+func sendFleetBatch(ctx context.Context, client *http.Client, target, compress string, wire []byte) sendResult {
 	req, err := newBatchRequest(ctx, target, "none", wire)
 	if err != nil {
-		return 0
+		return sendResult{}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0
+		return sendResult{}
 	}
 	defer resp.Body.Close()
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil || ctx.Err() != nil {
-		return 0
+		return sendResult{}
 	}
-	return resp.StatusCode
+	result := sendResult{status: resp.StatusCode}
+	if seconds, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 64); err == nil && seconds > 0 && seconds <= math.MaxInt64/int64(time.Second) {
+		result.retryAfter = time.Duration(seconds) * time.Second
+	}
+	return result
 }
 
 var sendResults = []string{"accepted", "rejected", "error", "skipped"}
@@ -81,7 +108,7 @@ func (s *fleetSender) activeSet() string {
 	return s.active
 }
 
-func (s *fleetSender) tick(ctx context.Context, send func(context.Context, string) int) {
+func (s *fleetSender) tick(ctx context.Context, batchID string, send func(context.Context, string) sendResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active == "primary" {
@@ -111,7 +138,7 @@ func validateFleetTargets(cfg fleetConfig) error {
 	return nil
 }
 
-func (s *fleetSender) probe(ctx context.Context, send func(context.Context, string) int) {
+func (s *fleetSender) probe(ctx context.Context, send func(context.Context, string) sendResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active != "fallback" {
@@ -130,7 +157,7 @@ func (s *fleetSender) probe(ctx context.Context, send func(context.Context, stri
 }
 
 // dispatch and its completion callback run with mu held.
-func (s *fleetSender) dispatch(ctx context.Context, targets []string, complete func(string, int), send func(context.Context, string) int) int {
+func (s *fleetSender) dispatch(ctx context.Context, targets []string, complete func(string, int), send func(context.Context, string) sendResult) int {
 	started := 0
 	for _, target := range targets {
 		metrics := s.stats[s.hosts[target]]
@@ -144,7 +171,7 @@ func (s *fleetSender) dispatch(ctx context.Context, targets []string, complete f
 		go func() {
 			defer s.work.Done()
 			reqCtx, cancel := context.WithTimeout(ctx, s.cfg.sendTimeout)
-			status := send(reqCtx, target)
+			status := send(reqCtx, target).status
 			cancel()
 			s.mu.Lock()
 			defer s.mu.Unlock()

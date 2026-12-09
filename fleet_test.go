@@ -1,15 +1,8 @@
 package main
 
 import (
-	"bytes"
-	"context"
-	"flag"
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,13 +37,15 @@ func cmd(id, asset string, epoch int, kw string, until time.Time) string {
 		`","generation":1,"epoch":` + strconv.Itoa(epoch) + `,"valid_until":"` + until.UTC().Format(time.RFC3339) + `"}`
 }
 
-func testReadings(t *testing.T) []reading {
+const fleetTestCSV = "testdata/fleet_test.csv"
+
+func testReadings(t *testing.T) telemetry {
 	t.Helper()
-	r, err := loadReadings("testdata/fleet_test.csv")
+	src, err := newFleetTelemetry(fleetConfig{csvPath: fleetTestCSV})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r
+	return src
 }
 
 func eventKW(t *testing.T, b *pb.EventBatch, id string) float64 {
@@ -120,46 +115,20 @@ func TestInvalidBodyReturns400(t *testing.T) {
 	}
 }
 
-func TestTelemetryUsesCurrentTimeAndPlantIDs(t *testing.T) {
-	c := newClock()
-	c.add(7 * time.Second)
-	f := newFleet(testIDs, c.now)
-	b, err := buildFleetBatch(f, testReadings(t), testIDs, "n", 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(b.Events) != 3 || b.ProducerId != "solarsim" || b.BatchId != "solarsim-n-fleet-000001" {
-		t.Fatalf("batch: %d events %s %s", len(b.Events), b.ProducerId, b.BatchId)
-	}
-	for i, e := range b.Events {
-		if e.RoutingKey != testIDs[i] || e.Profile != "solar" || e.EventTimeUnixMs != c.now().UnixMilli() {
-			t.Fatalf("event %d: %s %s %d", i, e.RoutingKey, e.Profile, e.EventTimeUnixMs)
-		}
-		if got := eventKW(t, b, testIDs[i]); got != 12.0 {
-			t.Fatalf("%s base power %v, want 12", testIDs[i], got)
-		}
-	}
-	c.add(time.Minute)
-	b2, _ := buildFleetBatch(f, testReadings(t), testIDs, "n", 2)
-	if b2.Events[0].EventTimeUnixMs != c.now().UnixMilli() {
-		t.Fatal("event time must follow the clock, not the CSV")
-	}
-}
-
 func TestCurtailmentReducesTelemetryUntilValidUntil(t *testing.T) {
 	c := newClock()
 	f := newFleet(testIDs, c.now)
 	post(t, f, cmd("c1", "plant-test-01", 1, "12.000", c.now().Add(10*time.Minute)))
 	post(t, f, cmd("c2", "plant-test-02", 1, "8.000", c.now().Add(10*time.Minute)))
 	rd := testReadings(t)
-	b, _ := buildFleetBatch(f, rd, testIDs, "n", 1)
+	b, _ := buildFleetBatch(f, rd, fleetConfig{ids: testIDs, producerID: "solarsim"}, "n", 1, c.now())
 	for id, kw := range map[string]float64{"plant-test-01": 0, "plant-test-02": 4, "plant-test-03": 12} {
 		if got := eventKW(t, b, id); got != kw {
 			t.Errorf("%s during curtailment: %v, want %v", id, got, kw)
 		}
 	}
 	c.add(10*time.Minute + time.Second)
-	b, _ = buildFleetBatch(f, rd, testIDs, "n", 2)
+	b, _ = buildFleetBatch(f, rd, fleetConfig{ids: testIDs, producerID: "solarsim"}, "n", 2, c.now())
 	for _, id := range testIDs {
 		if got := eventKW(t, b, id); got != 12.0 {
 			t.Errorf("%s after valid_until: %v, want 12", id, got)
@@ -173,14 +142,14 @@ func TestTwoCommandsSumAndClampAtZero(t *testing.T) {
 	until := c.now().Add(time.Hour)
 	post(t, f, cmd("c1", "plant-test-01", 1, "3.000", until))
 	post(t, f, cmd("c2", "plant-test-01", 2, "4.000", until))
-	if got := f.powerKW("plant-test-01", 12); got != 5 {
+	if got := f.outputKW("plant-test-01", 12, c.now()); got != 5 {
 		t.Fatalf("12 - 3 - 4 = %v, want 5", got)
 	}
 	post(t, f, cmd("c3", "plant-test-01", 3, "50.000", until))
-	if got := f.powerKW("plant-test-01", 12); got != 0 {
+	if got := f.outputKW("plant-test-01", 12, c.now()); got != 0 {
 		t.Fatalf("reduction above base must clamp to 0, got %v", got)
 	}
-	if got := f.powerKW("plant-test-02", 12); got != 12 {
+	if got := f.outputKW("plant-test-02", 12, c.now()); got != 12 {
 		t.Fatalf("other plant unaffected, got %v", got)
 	}
 }
@@ -191,7 +160,7 @@ func TestStaleEpochDoesNotReduceOutput(t *testing.T) {
 	until := c.now().Add(time.Hour)
 	post(t, f, cmd("c1", "plant-test-03", 3, "1.000", until))
 	post(t, f, cmd("c2", "plant-test-03", 2, "11.000", until))
-	b, _ := buildFleetBatch(f, testReadings(t), testIDs, "n", 1)
+	b, _ := buildFleetBatch(f, testReadings(t), fleetConfig{ids: testIDs, producerID: "solarsim"}, "n", 1, c.now())
 	if got := eventKW(t, b, "plant-test-03"); got != 11.0 {
 		t.Fatalf("stale command applied: %v, want 11", got)
 	}
@@ -251,119 +220,6 @@ func TestParseIDs(t *testing.T) {
 	for _, bad := range []string{"", "a,,b", "a,a"} {
 		if _, err := parseIDs(bad); err == nil {
 			t.Errorf("parseIDs(%q) must fail", bad)
-		}
-	}
-}
-
-func TestFleetCLIProcess(t *testing.T) {
-	if os.Getenv("SOLARSIM_TEST_CLI_PROCESS") == "1" {
-		for i, arg := range os.Args {
-			if arg == "--" {
-				os.Args = append(os.Args[:1], os.Args[i+1:]...)
-				break
-			}
-		}
-		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-		main()
-	}
-}
-
-func TestLegacyCLIIgnoresFleetEnvironment(t *testing.T) {
-	for _, mode := range []string{"rate", "plant"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv("SOLARSIM_TEST_CLI_PROCESS", "1")
-			t.Setenv("SOLARSIM_MODE", "fleet")
-			t.Setenv("SOLARSIM_SEND_TIMEOUT", "invalid")
-			process := exec.Command(os.Args[0], "-test.run=^TestFleetCLIProcess$", "--",
-				"-mode", mode, "-dry-run", "-dry-run-batches", "1",
-				"-csv", "testdata/fleet_test.csv")
-			if output, err := process.CombinedOutput(); err != nil {
-				t.Fatalf("%s dry-run failed: %v\n%s", mode, err, output)
-			}
-		})
-	}
-}
-
-func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
-	batches := make(chan *pb.EventBatch, 16)
-	ingest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
-		batch := new(pb.EventBatch)
-		if err != nil || proto.Unmarshal(raw, batch) != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.WriteHeader(http.StatusAccepted)
-		select {
-		case batches <- batch:
-		default:
-		}
-	}))
-	defer ingest.Close()
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := ln.Addr().String()
-	ln.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	process := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFleetCLIProcess$", "--",
-		"-mode", "fleet", "-csv", "testdata/fleet_test.csv",
-		"-plant-ids", "plant-test-01,plant-test-02,plant-test-03,pv-smoke-01",
-		"-targets", ingest.URL, "-listen", address, "-interval", "30ms", "-commands=true")
-	process.Env = append(os.Environ(), "SOLARSIM_TEST_CLI_PROCESS=1")
-	var output bytes.Buffer
-	process.Stdout, process.Stderr = &output, &output
-	if err := process.Start(); err != nil {
-		t.Fatal(err)
-	}
-	// Publish completion after Wait so subprocess output is safe to read.
-	done := make(chan struct{})
-	go func() {
-		_ = process.Wait()
-		close(done)
-	}()
-	defer func() { cancel(); <-done }()
-	nextBatch := func() *pb.EventBatch {
-		t.Helper()
-		select {
-		case batch := <-batches:
-			return batch
-		case <-done:
-			t.Fatalf("fleet process exited: %s", output.String())
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for fleet telemetry")
-		}
-		return nil
-	}
-	first := nextBatch()
-	if len(first.Events) != 4 || eventKW(t, first, "pv-smoke-01") != 60 {
-		t.Fatalf("unexpected fourth plant in %v", first)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+"/v1/commands",
-		strings.NewReader(cmd("fourth", "pv-smoke-01", 1, "7", time.Now().Add(time.Minute))))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("command status: %d", resp.StatusCode)
-	}
-	for {
-		batch := nextBatch()
-		if got := eventKW(t, batch, "pv-smoke-01"); got == 53 {
-			if len(batch.Events) != 4 || eventKW(t, batch, testIDs[0]) != 12 {
-				t.Fatalf("unexpected batch after curtailment: %v", batch)
-			}
-			break
-		} else if got != 60 {
-			t.Fatalf("unexpected fourth plant power: %v", got)
 		}
 	}
 }

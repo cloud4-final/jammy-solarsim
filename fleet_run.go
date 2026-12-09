@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+)
+
+func listenFleet(raw string) ([]net.Listener, error) {
+	var listeners []net.Listener
+	for _, address := range strings.Split(raw, ",") {
+		address = strings.TrimSpace(address)
+		var ln net.Listener
+		var err error
+		if address == "" {
+			err = fmt.Errorf("empty -listen address")
+		} else {
+			ln, err = net.Listen("tcp", address)
+		}
+		if err != nil {
+			for _, opened := range listeners {
+				_ = opened.Close()
+			}
+			return nil, err
+		}
+		listeners = append(listeners, ln)
+	}
+	return listeners, nil
+}
+
+func runFleet(ctx context.Context, cfg fleetConfig) error {
+	src, err := newFleetTelemetry(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := validateFleetTargets(cfg); err != nil {
+		return err
+	}
+	f := newFleet(cfg.ids, time.Now)
+	f.loadState(cfg.stateFile)
+	f.sender = newFleetSender(cfg, f.now)
+	listeners, err := listenFleet(cfg.listen)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: newFleetMux(f, cfg.commands), ReadHeaderTimeout: 5 * time.Second}
+	serveErr := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func() { serveErr <- srv.Serve(ln) }()
+	}
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sctx)
+	}()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	sendCtx, cancelSends := context.WithCancel(ctx)
+	defer func() {
+		cancelSends()
+		f.sender.work.Wait()
+		client.CloseIdleConnections()
+	}()
+	nonce := randHex(4)
+	var seq uint64
+	tick := time.NewTicker(cfg.interval)
+	defer tick.Stop()
+	var probes <-chan time.Time
+	if len(cfg.fallback) > 0 {
+		probeTicker := time.NewTicker(cfg.probeInterval)
+		defer probeTicker.Stop()
+		probes = probeTicker.C
+	}
+	emit := func(dispatch func(context.Context, string, func(context.Context, string) sendResult)) error {
+		seq++
+		batch, err := buildFleetBatch(f, src, cfg, nonce, seq, f.now())
+		if err != nil {
+			return err
+		}
+		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		dispatch(sendCtx, batch.BatchId, func(ctx context.Context, target string) sendResult {
+			return sendFleetBatch(ctx, client, target, cfg.compress, raw)
+		})
+		return nil
+	}
+	if err := emit(f.sender.tick); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-serveErr:
+			return err
+		case <-tick.C:
+			if err := emit(f.sender.tick); err != nil {
+				return err
+			}
+		case <-probes:
+			if f.sender.activeSet() == "fallback" {
+				if err := emit(func(ctx context.Context, _ string, send func(context.Context, string) sendResult) {
+					f.sender.probe(ctx, send)
+				}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
