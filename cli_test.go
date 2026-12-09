@@ -102,7 +102,7 @@ func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
 		return nil
 	}
 	first := nextBatch()
-	if len(first.Events) != 4 || eventKW(t, first, "pv-smoke-01") != 60 {
+	if len(first.Events) != 4 || !matchesModelPower(t, first, "pv-smoke-01", 0) {
 		t.Fatalf("unexpected fourth plant in %v", first)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+"/v1/commands",
@@ -120,13 +120,13 @@ func TestFleetCLIEmitsAndCurtailsFourthPlant(t *testing.T) {
 	}
 	for {
 		batch := nextBatch()
-		if got := eventKW(t, batch, "pv-smoke-01"); got == 53 {
-			if len(batch.Events) != 4 || eventKW(t, batch, testIDs[0]) != 12 {
+		if matchesModelPower(t, batch, "pv-smoke-01", 7) {
+			if len(batch.Events) != 4 || !matchesModelPower(t, batch, testIDs[0], 0) {
 				t.Fatalf("unexpected batch after curtailment: %v", batch)
 			}
 			break
-		} else if got != 60 {
-			t.Fatalf("unexpected fourth plant power: %v", got)
+		} else if !matchesModelPower(t, batch, "pv-smoke-01", 0) {
+			t.Fatalf("unexpected fourth plant power: %v", eventKW(t, batch, "pv-smoke-01"))
 		}
 	}
 }

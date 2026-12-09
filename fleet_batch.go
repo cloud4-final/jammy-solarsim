@@ -15,11 +15,11 @@ type telemetry interface {
 type csvTelemetry []reading
 
 func newFleetTelemetry(cfg fleetConfig) (telemetry, error) {
-	rows, err := loadReadings(cfg.csvPath)
+	model, err := newSolarTelemetry(cfg.modelConfig, len(cfg.ids))
 	if err != nil {
 		return nil, err
 	}
-	return csvTelemetry(rows), nil
+	return model, nil
 }
 
 func (readings csvTelemetry) Reading(i int, id string, seq uint64, _ time.Time) (reading, error) {
@@ -44,9 +44,8 @@ func buildFleetBatch(f *fleet, src telemetry, cfg fleetConfig, nonce string, seq
 		if err != nil {
 			return nil, err
 		}
-		// Preserve the per-plant curtailment clock read in fleet mode.
 		payload, err := proto.MarshalOptions{Deterministic: true}.Marshal(&pb.SolarReading{
-			AssetId: id, PowerKw: f.outputKW(id, row.powerKw, f.now()), IrradianceWm2: row.irradianceWm2,
+			AssetId: id, PowerKw: f.outputKW(id, row.powerKw, t), IrradianceWm2: row.irradianceWm2,
 			TemperatureC: row.temperatureC, Status: row.status,
 		})
 		if err != nil {
