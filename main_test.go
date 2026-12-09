@@ -170,3 +170,13 @@ func TestFleetEnvironmentValidatesTimeout(t *testing.T) {
 		t.Fatalf("expected invalid fleet timeout error, got %v", err)
 	}
 }
+
+func TestFleetModelConfigExits2(t *testing.T) {
+	for _, args := range [][]string{
+		{"-mode", "fleet", "-targets", "http://127.0.0.1:1", "-plant-capacity-kw", "-1"},
+		{"-mode", "fleet", "-targets", "http://127.0.0.1:1", "-plant-capacity-kw", "100001"},
+		{"-mode", "fleet", "-targets", "http://127.0.0.1:1", "-sky", "storm"},
+	} {
+		assertCLIExit2(t, "invalid solar model configuration", args...)
+	}
+}

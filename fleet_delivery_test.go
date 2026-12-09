@@ -502,7 +502,6 @@ func TestDeliveryFleetZstdCompression(t *testing.T) {
 		interval:   time.Hour,
 		compress:   "zstd",
 		producerID: "solarsim",
-		csvPath:    fleetTestCSV,
 		deliveryConfig: deliveryConfig{
 			sendTimeout: time.Second,
 		},

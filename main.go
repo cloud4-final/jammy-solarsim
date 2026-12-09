@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -253,6 +254,9 @@ func main() {
 			usageError(err)
 		}
 		err = runFleet(context.Background(), fleetCfg)
+		if errors.Is(err, errModelConfig) {
+			usageError(err)
+		}
 		if err != nil {
 			log.Fatal(err)
 		}

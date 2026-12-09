@@ -14,7 +14,6 @@ type fleetConfig struct {
 	interval   time.Duration
 	compress   string
 	producerID string
-	csvPath    string
 	modelConfig
 	deliveryConfig
 	commandConfig
