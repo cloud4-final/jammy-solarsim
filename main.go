@@ -252,9 +252,7 @@ func main() {
 		if err := parseFleetFlags(&fleetCfg, plantIDsRaw); err != nil {
 			usageError(err)
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		err = runFleet(ctx, fleetCfg)
+		err = runFleet(context.Background(), fleetCfg)
 		if err != nil {
 			log.Fatal(err)
 		}
