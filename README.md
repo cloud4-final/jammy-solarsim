@@ -77,7 +77,7 @@ Fleet은 primary 대상마다 전송 lane을 두고 같은 배치를 보냅니�
 | `rate` | `wire-mb-s`, `raw-mb-s`, `events-s`, `assets` |
 | `plant` | `plants` |
 | `plant`, `fleet` | `interval` |
-| `rate`, `plant` | `profile`, `asset-prefix`, `events-per-batch`, `csv`, `duration`, `warmup`, `grace`, `max-in-flight`, `dry-run`, `dry-run-batches`, `synth-blob-bytes` (`synth-large` 전용) |
+| `rate`, `plant` | `profile`, `asset-prefix`, `events-per-batch`, `csv`, `duration`, `warmup`, `grace`, `max-in-flight`, `dry-run`, `dry-run-batches`, `batch-attempts-jsonl`, `synth-blob-bytes` (`synth-large` 전용) |
 | `fleet` | `plant-ids`, `plant-capacity-kw`, `plant-lat`, `plant-lon`, `weather-seed`, `sky`, `listen`, `commands`, `state-file`, `fallback-targets`, `send-timeout`, `failover-after`, `probe-interval`, `retry-buffer`, `retry-max-age`, `retry-backoff-max`, `curtail-ramp-pct-s`, `curtail-delay` |
 
 Fleet 기본 주기는 `5s`, 기본 listen은 `:8080`입니다. `-plant-ids` 기본값은 `plant-test-01,plant-test-02,plant-test-03`입니다. `-plant-capacity-kw`, `-plant-lat`, `-plant-lon`에는 전체 발전소의 공통값 하나 또는 발전소 ID 순서에 맞춘 쉼표 목록을 지정할 수 있습니다. Fleet은 `solar` 프로필과 기본 producer ID `solarsim`을 사용합니다.
@@ -97,6 +97,17 @@ systemctl --user status solarsim-fleet.service
 `solarsim -version`은 `version`, `revision`, `modified`를 출력합니다. 설치기는 Git 정보가 있는 artifact를 검사하고 `modified=true`이면 거부합니다. 로컬 테스트에서만 `--allow-dirty`로 우회할 수 있습니다. 설치기는 기존 env를 유지합니다. 설치 파일은 출력된 타임스탬프 백업 디렉터리에 보관합니다. 복원하려면 서비스를 중지하고 `deploy/install.sh --revert '<backup-dir>'`를 실행한 뒤 `systemctl --user daemon-reload`를 실행합니다. 첫 설치를 되돌릴 때는 중지 전에 `systemctl --user disable solarsim-fleet.service`를 실행합니다. 이전 서비스를 복원했다면 필요에 따라 다시 시작합니다. 복원 시 `fleet-state.json`도 백업 시점으로 돌아갑니다. 서비스가 백업 이후 받은 명령 상태는 복원본에 포함되지 않습니다. 기존 `fleet_test.csv`는 백업에 포함됩니다.
 
 Bulk는 `~/.config/solarsim/bulk-example.env`를 `bulk-<이름>.env`로 복사해 모드, 대상, 압축과 볼륨을 설정합니다. `systemctl --user start solarsim-bulk@<이름>`으로 실행하고 `systemctl --user stop solarsim-bulk@<이름>`으로 종료합니다. 요약은 `journalctl --user -u solarsim-bulk@<이름>`에서 확인합니다. Bulk unit은 `CPUQuota=150%`와 `Nice=10`을 적용합니다.
+
+### Bulk 배치 전송 기록
+
+`-batch-attempts-jsonl /절대경로/attempts.jsonl`을 지정하면 `rate`, `plant`에서 배치 전송 시도마다 한 줄을 파일에 추가합니다. systemd에서는 `~/.config/solarsim/bulk-<이름>.env`에 `SOLARSIM_BATCH_ATTEMPTS_JSONL=/절대경로/attempts.jsonl`을 추가하고 해당 인스턴스를 시작하거나 재시작합니다. 서비스 계정이 쓸 수 있는 기존 디렉터리에 인스턴스별 파일을 지정하세요. 새 파일은 권한 `0600`으로 생성합니다. 옵션의 기본값은 빈 문자열이며 `-dry-run`은 파일을 열지 않습니다.
+
+- `batch_id`와 `send_started_at`(UTC RFC 3339)를 기록합니다. 줄 순서는 완료 순서에 따라 달라질 수 있습니다. `measured=false`는 워밍업 구간입니다.
+- `target_index`는 `SOLARSIM_TARGETS` 또는 `-targets`에 지정한 순서의 1부터 시작하는 번호입니다. JSONL에는 URL과 원본 네트워크 오류 문자열이 들어가지 않습니다.
+- `http_status=0`은 응답 헤더를 받기 전에 실패했다는 뜻입니다. `transport_failure`에는 `timeout`, `canceled`, `transport_error`, `request_error` 중 해당 값이 들어갑니다. 응답 본문을 읽다가 실패하면 HTTP 상태와 실패 유형을 함께 기록합니다.
+- 배치 ID가 일치하는 202 응답의 `receipt`에는 `batch_id`, `accepted`, `rejected`, `duplicate`가 들어갑니다. 503이나 타임아웃 뒤의 저장 여부는 별도 확인이 필요합니다.
+
+기록 파일을 열거나 쓰는 데 실패하면 실행을 중단합니다. 종료 시 파일을 동기화하고 오류를 종료 상태에 반영합니다. 장시간 실행에서는 파일 크기와 여유 디스크를 확인하세요.
 
 로그아웃 후에도 서비스가 필요하면 관리자에게 `sudo loginctl enable-linger "$USER"`를 요청합니다.
 
