@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -46,6 +47,14 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 	if err := validateFleetTargets(cfg); err != nil {
 		return err
 	}
+	var zw *zstd.Encoder
+	if cfg.compress == "zstd" {
+		zw, err = zstd.NewWriter(nil)
+		if err != nil {
+			return err
+		}
+		defer zw.Close()
+	}
 	f := newFleet(cfg.ids, time.Now)
 	f.loadState(cfg.stateFile)
 	f.sender = newFleetSender(cfg, f.now)
@@ -69,10 +78,9 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		_ = srv.Shutdown(sctx)
 	}()
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	sendCtx, cancelSends := context.WithCancel(ctx)
+	sendCtx, cancelSends := context.WithCancel(context.Background())
 	defer func() {
-		cancelSends()
-		f.sender.work.Wait()
+		f.sender.shutdown(cfg.sendTimeout, cancelSends)
 		client.CloseIdleConnections()
 	}()
 	nonce := randHex(4)
@@ -85,7 +93,7 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		defer probeTicker.Stop()
 		probes = probeTicker.C
 	}
-	emit := func(dispatch func(context.Context, string, func(context.Context, string) sendResult)) error {
+	emit := func(countBytes bool, dispatch func(context.Context, string, func(context.Context, string) sendResult)) error {
 		seq++
 		batch, err := buildFleetBatch(f, src, cfg, nonce, seq, f.now())
 		if err != nil {
@@ -95,12 +103,19 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		if err != nil {
 			return err
 		}
+		wire := raw
+		if zw != nil {
+			wire = zw.EncodeAll(raw, nil)
+		}
+		if countBytes {
+			f.sender.recordBytes(len(raw), len(wire))
+		}
 		dispatch(sendCtx, batch.BatchId, func(ctx context.Context, target string) sendResult {
-			return sendFleetBatch(ctx, client, target, cfg.compress, raw)
+			return sendFleetBatch(ctx, client, target, cfg.compress, wire)
 		})
 		return nil
 	}
-	if err := emit(f.sender.tick); err != nil {
+	if err := emit(true, f.sender.tick); err != nil {
 		return err
 	}
 	for {
@@ -110,12 +125,12 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		case err := <-serveErr:
 			return err
 		case <-tick.C:
-			if err := emit(f.sender.tick); err != nil {
+			if err := emit(true, f.sender.tick); err != nil {
 				return err
 			}
 		case <-probes:
 			if f.sender.activeSet() == "fallback" {
-				if err := emit(func(ctx context.Context, _ string, send func(context.Context, string) sendResult) {
+				if err := emit(false, func(ctx context.Context, _ string, send func(context.Context, string) sendResult) {
 					f.sender.probe(ctx, send)
 				}); err != nil {
 					return err

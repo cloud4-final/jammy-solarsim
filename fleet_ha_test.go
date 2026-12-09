@@ -11,44 +11,113 @@ import (
 	"time"
 )
 
-func TestFleetFailoverAndProbeRecovery(t *testing.T) {
-	c := newClock()
-	f := newFleet(testIDs, c.now)
-	cfg := fleetConfig{deliveryConfig: deliveryConfig{fallback: []string{"http://b"}, failoverAfter: 3, probeInterval: 15 * time.Second}, targets: []string{"http://a1", "http://a2"}, interval: time.Second}
-	r := newFleetSender(cfg, c.now)
-	f.sender = r
-	check := func(dispatch func(context.Context, func(context.Context, string) sendResult), a1, a2 int, want string) {
-		t.Helper()
-		dispatch(context.Background(), func(_ context.Context, target string) sendResult {
-			switch target {
-			case "http://a1":
-				return sendResult{status: a1}
-			case "http://a2":
-				return sendResult{status: a2}
-			default:
-				return sendResult{status: 202}
+func waitForLanesIdle(t *testing.T, s *fleetSender) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		busy := false
+		for _, lane := range s.lanes {
+			if lane.inflight {
+				busy = true
+				break
 			}
+		}
+		s.mu.Unlock()
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lanes did not become idle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestFleetFailoverAndProbeRecovery(t *testing.T) {
+	f := newFleet(testIDs, time.Now)
+	cfg := fleetConfig{
+		deliveryConfig: deliveryConfig{
+			fallback:        []string{"http://b"},
+			failoverAfter:   3,
+			probeInterval:   15 * time.Second,
+			retryBackoffMax: 5 * time.Millisecond,
+		},
+		targets:  []string{"http://a1", "http://a2"},
+		interval: time.Second,
+	}
+	r := newFleetSender(cfg, time.Now)
+	f.sender = r
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { r.shutdown(0, cancel) }()
+
+	// Drive a2 through: 500 -> 202 (resets failure count) -> new tick -> 500 x3 -> failover.
+	a2Statuses := []int{500, 202, 500, 500, 500}
+	var a2Idx atomic.Int32
+	a2Accepted := make(chan struct{}, 1)
+	bDone := make(chan struct{}, 1)
+	send := func(_ context.Context, target string) sendResult {
+		switch target {
+		case "http://a1":
+			return sendResult{status: 0}
+		case "http://a2":
+			i := int(a2Idx.Add(1)) - 1
+			if i >= len(a2Statuses) {
+				return sendResult{status: 500}
+			}
+			if a2Statuses[i] == 202 {
+				select {
+				case a2Accepted <- struct{}{}:
+				default:
+				}
+			}
+			return sendResult{status: a2Statuses[i]}
+		default:
+			select {
+			case bDone <- struct{}{}:
+			default:
+			}
+			return sendResult{status: 202}
+		}
+	}
+	r.tick(ctx, "batch1", send)
+	select {
+	case <-a2Accepted:
+	case <-time.After(time.Second):
+		t.Fatal("a2 did not accept retry")
+	}
+	r.tick(ctx, "batch2", send)
+
+	// Wait until fallback is triggered and http://b accepts the drained batch.
+	select {
+	case <-bDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("did not failover to fallback; active=%s a2Idx=%d", r.activeSet(), a2Idx.Load())
+	}
+	if got := r.activeSet(); got != "fallback" {
+		t.Fatalf("active=%s want fallback", got)
+	}
+	if got := int(a2Idx.Load()); got < 5 {
+		t.Fatalf("expected at least 5 a2 attempts (with reset on 202), got %d", got)
+	}
+
+	probeCheck := func(a1 int, want string) {
+		t.Helper()
+		r.probe(ctx, func(_ context.Context, target string) sendResult {
+			if target == "http://a1" {
+				return sendResult{status: a1}
+			}
+			return sendResult{status: 500}
 		})
 		r.work.Wait()
 		if got := r.activeSet(); got != want {
 			t.Fatalf("active=%s want %s", got, want)
 		}
 	}
-	tick := func(a1, a2 int, want string) {
-		check(func(ctx context.Context, send func(context.Context, string) sendResult) {
-			r.tick(ctx, "batch", send)
-		}, a1, a2, want)
-	}
-	tick(0, 500, "primary")
-	tick(0, 202, "primary")
-	tick(0, 500, "primary")
-	tick(0, 500, "primary")
-	tick(0, 500, "fallback")
-	tick(202, 202, "fallback")
 	for _, status := range []int{202, 500, 202} {
-		check(r.probe, status, 500, "fallback")
+		probeCheck(status, "fallback")
 	}
-	check(r.probe, 202, 500, "primary")
+	probeCheck(202, "primary")
 }
 
 func TestFleetSlowTargetIsolationAndReadiness(t *testing.T) {
@@ -56,6 +125,12 @@ func TestFleetSlowTargetIsolationAndReadiness(t *testing.T) {
 	f := newFleet(testIDs, c.now)
 	r := newFleetSender(fleetConfig{deliveryConfig: deliveryConfig{sendTimeout: 3 * time.Second}, targets: []string{"http://user:secret@slow:8081", "http://fast"}, interval: time.Second}, c.now)
 	f.sender = r
+	ctx, cancel := context.WithCancel(context.Background())
+	release := make(chan struct{})
+	defer func() {
+		close(release)
+		r.shutdown(0, cancel)
+	}()
 	mux := newFleetMux(f, true)
 	get := func(path string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
@@ -65,8 +140,6 @@ func TestFleetSlowTargetIsolationAndReadiness(t *testing.T) {
 	if got := get("/readyz").Code; got != 503 {
 		t.Fatal(got)
 	}
-	release := make(chan struct{})
-	defer func() { close(release); r.work.Wait() }()
 	fast := make(chan struct{}, 2)
 	send := func(ctx context.Context, target string) sendResult {
 		if strings.Contains(target, "slow") {
@@ -80,31 +153,22 @@ func TestFleetSlowTargetIsolationAndReadiness(t *testing.T) {
 		return sendResult{status: 202}
 	}
 	for range 2 {
-		r.tick(context.Background(), "batch", send)
+		r.tick(ctx, "batch", send)
 		select {
 		case <-fast:
 		case <-time.After(time.Second):
 			t.Fatal("slow target blocked fast target")
 		}
-		deadline := time.Now().Add(time.Second)
-		for {
-			r.mu.Lock()
-			busy := r.inflight["http://fast"]
-			r.mu.Unlock()
-			if !busy {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("fast result did not complete")
-			}
-			time.Sleep(time.Millisecond)
-		}
+		waitForFleetTarget(t, r, "http://fast")
 	}
 	if got := get("/readyz").Code; got != 200 {
 		t.Fatal(got)
 	}
 	metrics := get("/metrics").Body.String()
-	if !strings.Contains(metrics, `jammy_solarsim_send_total{target="slow:8081",result="skipped"} 1`) || strings.Contains(metrics, "secret") {
+	if !strings.Contains(metrics, `jammy_solarsim_batches_delivered_total{target="fast"} 2`) ||
+		!strings.Contains(metrics, `jammy_solarsim_retry_queue_batches{target="slow:8081"} 2`) ||
+		strings.Contains(metrics, "secret") ||
+		strings.Contains(metrics, "skipped") {
 		t.Fatal(metrics)
 	}
 	if got := get("/v1/state").Body.String(); !strings.Contains(got, `"active_set":"primary"`) || !strings.Contains(got, testIDs[0]) {
@@ -178,42 +242,64 @@ func TestFleetProbesBetweenTelemetryTicks(t *testing.T) {
 	}
 }
 
-func TestFleetSkippedTicksDoNotCountAsFailedAttempts(t *testing.T) {
-	s := newFleetSender(fleetConfig{deliveryConfig: deliveryConfig{fallback: []string{"http://b"}, failoverAfter: 2, sendTimeout: time.Millisecond}, targets: []string{"http://a"}}, time.Now)
-	send := func(ctx context.Context, _ string) sendResult {
-		<-ctx.Done()
+func TestFleetRetriesCountAsFailedAttempts(t *testing.T) {
+	s := newFleetSender(fleetConfig{
+		deliveryConfig: deliveryConfig{
+			fallback:        []string{"http://b"},
+			failoverAfter:   2,
+			sendTimeout:     5 * time.Millisecond,
+			retryBackoffMax: 5 * time.Millisecond,
+		},
+		targets: []string{"http://a"},
+	}, time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+
+	var attempts atomic.Int32
+	done := make(chan struct{}, 1)
+	s.tick(ctx, "batch", func(reqCtx context.Context, target string) sendResult {
+		if target == "http://b" {
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+			return sendResult{status: 202}
+		}
+		<-reqCtx.Done()
+		attempts.Add(1)
 		return sendResult{}
-	}
-	// Hold the first completion through a skipped tick.
-	release := make(chan struct{})
-	s.tick(context.Background(), "batch", func(ctx context.Context, target string) sendResult {
-		status := send(ctx, target)
-		<-release
-		return status
 	})
-	s.tick(context.Background(), "batch", send)
-	close(release)
-	s.work.Wait()
-	if got := s.activeSet(); got != "primary" {
-		t.Fatalf("one timeout changed active target set to %s", got)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("two timeouts (initial + retry) did not trigger failover; attempts=%d", attempts.Load())
 	}
-	s.tick(context.Background(), "batch", send)
-	s.work.Wait()
 	if got := s.activeSet(); got != "fallback" {
-		t.Fatalf("two distinct timeouts left active target set at %s", got)
+		t.Fatalf("active=%s want fallback", got)
 	}
 }
 
 func TestFleetProbeWhileFallbackSendIsInFlight(t *testing.T) {
 	cfg := fleetConfig{deliveryConfig: deliveryConfig{fallback: []string{"http://b"}, failoverAfter: 1, sendTimeout: time.Second}, targets: []string{"http://a"}}
 	s := newFleetSender(cfg, time.Now)
-	ctx := context.Background()
-	s.tick(ctx, "batch", func(context.Context, string) sendResult { return sendResult{status: 500} })
-	s.work.Wait()
+	ctx, cancel := context.WithCancel(context.Background())
 	release := make(chan struct{})
-	defer func() { close(release); s.work.Wait() }()
+	defer func() {
+		close(release)
+		s.shutdown(0, cancel)
+	}()
+	s.tick(ctx, "batch", func(_ context.Context, target string) sendResult {
+		if target == "http://a" {
+			return sendResult{status: 500}
+		}
+		return sendResult{status: 202}
+	})
+	waitForLanesIdle(t, s)
+	if got := s.activeSet(); got != "fallback" {
+		t.Fatalf("active=%s want fallback", got)
+	}
 	started := make(chan struct{})
-	s.tick(ctx, "batch", func(context.Context, string) sendResult {
+	s.tick(ctx, "batch2", func(context.Context, string) sendResult {
 		close(started)
 		<-release
 		return sendResult{status: 202}
@@ -243,7 +329,13 @@ func waitForFleetTarget(t *testing.T, s *fleetSender, target string) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		s.mu.Lock()
-		busy := s.inflight[target]
+		busy := false
+		for _, lane := range s.lanes {
+			if lane.primary == target && lane.inflight {
+				busy = true
+				break
+			}
+		}
 		s.mu.Unlock()
 		if !busy {
 			return
@@ -257,41 +349,71 @@ func waitForFleetTarget(t *testing.T, s *fleetSender, target string) {
 
 func TestFleetStaggeredPrimaryFailuresTriggerFailover(t *testing.T) {
 	const a, b = "http://a", "http://b"
-	cfg := fleetConfig{deliveryConfig: deliveryConfig{fallback: []string{"http://backup"}, sendTimeout: 10 * time.Second, failoverAfter: 3}, targets: []string{a, b}}
+	cfg := fleetConfig{
+		deliveryConfig: deliveryConfig{
+			fallback:        []string{"http://backup"},
+			sendTimeout:     10 * time.Second,
+			failoverAfter:   3,
+			retryBackoffMax: time.Millisecond,
+		},
+		targets: []string{a, b},
+	}
 	s := newFleetSender(cfg, time.Now)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer func() { cancel(); s.work.Wait() }()
+	defer func() { s.shutdown(0, cancel) }()
+
 	release := map[string]chan struct{}{a: make(chan struct{}, 1), b: make(chan struct{}, 1)}
+	completed := map[string]chan struct{}{a: make(chan struct{}, 4), b: make(chan struct{}, 4)}
 	send := func(ctx context.Context, target string) sendResult {
+		if target == "http://backup" {
+			return sendResult{status: 202}
+		}
 		select {
 		case <-release[target]:
+			completed[target] <- struct{}{}
 			return sendResult{status: http.StatusServiceUnavailable}
 		case <-ctx.Done():
 			return sendResult{}
 		}
 	}
 
-	// Each tick after the first skips the target whose previous request is held.
+	s.tick(ctx, "batch", send)
 	for i, target := range []string{a, b, a, b, a, b} {
-		s.tick(ctx, "batch", send)
 		release[target] <- struct{}{}
-		waitForFleetTarget(t, s, target)
+		select {
+		case <-completed[target]:
+		case <-time.After(time.Second):
+			t.Fatalf("target %s did not complete", target)
+		}
 		want := "primary"
 		if i == 5 {
 			want = "fallback"
 		}
-		if got := s.activeSet(); got != want {
-			t.Fatalf("after completion %d, active=%s want %s", i+1, got, want)
+		deadline := time.Now().Add(time.Second)
+		for s.activeSet() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("after completion %d, active=%s want %s", i+1, s.activeSet(), want)
+			}
+			time.Sleep(time.Millisecond)
 		}
 	}
 }
 
 func TestFleetPartialFailureDoesNotTriggerFailover(t *testing.T) {
-	s := newFleetSender(fleetConfig{deliveryConfig: deliveryConfig{fallback: []string{"http://backup"}, sendTimeout: 5 * time.Second, failoverAfter: 2}, targets: []string{"http://healthy", "http://failed"}}, time.Now)
+	s := newFleetSender(fleetConfig{
+		deliveryConfig: deliveryConfig{
+			fallback:        []string{"http://backup"},
+			sendTimeout:     5 * time.Second,
+			failoverAfter:   2,
+			retryBackoffMax: 5 * time.Millisecond,
+		},
+		targets: []string{"http://healthy", "http://failed"},
+	}, time.Now)
 	release := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer func() { cancel(); s.work.Wait() }()
-	failed := make(chan struct{}, 3)
+	defer func() { s.shutdown(0, cancel) }()
+
+	failed := make(chan struct{}, 8)
 	send := func(ctx context.Context, target string) sendResult {
 		if target == "http://healthy" {
 			select {
@@ -301,23 +423,25 @@ func TestFleetPartialFailureDoesNotTriggerFailover(t *testing.T) {
 				return sendResult{}
 			}
 		}
-		failed <- struct{}{}
+		select {
+		case failed <- struct{}{}:
+		default:
+		}
 		return sendResult{status: 503}
 	}
+	s.tick(ctx, "batch", send)
 	for range 3 {
-		s.tick(ctx, "batch", send)
 		select {
 		case <-failed:
 		case <-time.After(time.Second):
 			t.Fatal("failed target did not send")
 		}
-		waitForFleetTarget(t, s, "http://failed")
 		if got := s.activeSet(); got != "primary" {
 			t.Fatalf("while healthy target was in flight, active=%s want primary", got)
 		}
 	}
 	release <- struct{}{}
-	s.work.Wait()
+	waitForFleetTarget(t, s, "http://healthy")
 	if s.activeSet() != "primary" {
 		t.Fatalf("healthy target returned 202 with no failed attempts but set=%s", s.activeSet())
 	}
@@ -355,7 +479,7 @@ func TestFleetIncompleteAcceptedResponseTriggersFailover(t *testing.T) {
 			cfg := fleetConfig{
 				ids: testIDs, targets: []string{primary.URL, peer.URL},
 				listen: "127.0.0.1:0", interval: 150 * time.Millisecond,
-				deliveryConfig: deliveryConfig{fallback: []string{fallback.URL}, probeInterval: time.Hour, sendTimeout: 100 * time.Millisecond, failoverAfter: 2},
+				deliveryConfig: deliveryConfig{fallback: []string{fallback.URL}, probeInterval: time.Hour, sendTimeout: 100 * time.Millisecond, failoverAfter: 2, retryBackoffMax: 5 * time.Millisecond},
 				csvPath:        fleetTestCSV, producerID: "solarsim",
 			}
 
