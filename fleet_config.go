@@ -1,0 +1,51 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+)
+
+type fleetConfig struct {
+	ids        []string
+	targets    []string
+	listen     string
+	interval   time.Duration
+	compress   string
+	producerID string
+	csvPath    string
+	modelConfig
+	deliveryConfig
+	commandConfig
+}
+
+func parseIDs(raw string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, item := range strings.Split(raw, ",") {
+		id := strings.TrimSpace(item)
+		if id == "" || seen[id] {
+			return nil, fmt.Errorf("invalid -plant-ids %q: empty or duplicate id", raw)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func parseFleetFlags(cfg *fleetConfig, plantIDsRaw string) error {
+	var err error
+	cfg.ids, err = parseIDs(plantIDsRaw)
+	if err != nil {
+		return err
+	}
+	cfg.fallback, err = parseTargets(cfg.fallbackCSV)
+	if err != nil {
+		return err
+	}
+	if cfg.interval <= 0 || cfg.interval > time.Duration(math.MaxInt64/3) || cfg.sendTimeout <= 0 || cfg.failoverAfter < 1 || cfg.probeInterval <= 0 {
+		return fmt.Errorf("fleet requires positive -interval, -send-timeout, -failover-after and -probe-interval")
+	}
+	return nil
+}
