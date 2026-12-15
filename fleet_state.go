@@ -48,11 +48,22 @@ type pendingCommandState struct {
 	result   storedResult
 }
 
-func (f *fleet) loadState(path string) {
+type stateFileError struct {
+	path string
+	err  error
+}
+
+func (e *stateFileError) Error() string {
+	return fmt.Sprintf("fleet state file %s unreadable: %v; move it aside to start empty", e.path, e.err)
+}
+
+func (e *stateFileError) Unwrap() error { return e.err }
+
+func (f *fleet) loadState(path string) error {
 	if err := f.tryLoadState(path); err != nil {
-		fmt.Fprintf(os.Stderr, "fleet state file %s unreadable: %v; move it aside to start empty\n", path, err)
-		os.Exit(1)
+		return &stateFileError{path: path, err: err}
 	}
+	return nil
 }
 
 func (f *fleet) tryLoadState(path string) error {

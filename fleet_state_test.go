@@ -117,9 +117,8 @@ func TestFleetCommandStateProtectsUnexpiredResultsAtCapacity(t *testing.T) {
 
 func TestFleetCorruptStateExits(t *testing.T) {
 	if path := os.Getenv("SOLARSIM_TEST_CORRUPT_STATE_PATH"); path != "" {
-		c := newClock()
-		f := newFleet(testIDs, c.now)
-		f.loadState(path)
+		os.Args = []string{"solarsim", "-mode", "fleet", "-targets", "http://127.0.0.1:1", "-listen", "127.0.0.1:0", "-state-file", path}
+		main()
 		return
 	}
 	c := newClock()

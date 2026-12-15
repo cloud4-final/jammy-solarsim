@@ -303,6 +303,11 @@ func main() {
 		if errors.Is(err, errModelConfig) {
 			usageError(err)
 		}
+		var stateErr *stateFileError
+		if errors.As(err, &stateErr) {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
