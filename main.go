@@ -21,6 +21,8 @@ import (
 
 var version = "dev"
 
+const defaultListenAddr = ":8080"
+
 func randHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
@@ -244,7 +246,7 @@ func main() {
 	var plantIDsRaw string
 	var fleetCfg fleetConfig
 	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")
-	flag.StringVar(&fleetCfg.listen, "listen", ":8080", "comma-separated command/metrics listen addresses (fleet mode)")
+	flag.StringVar(&fleetCfg.listen, "listen", defaultListenAddr, "comma-separated command/metrics listen addresses (fleet mode)")
 	registerModelFlags(flag.CommandLine, &fleetCfg.modelConfig)
 	registerDeliveryFlags(flag.CommandLine, &fleetCfg.deliveryConfig)
 	registerCommandFlags(flag.CommandLine, &fleetCfg.commandConfig)
