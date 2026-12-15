@@ -21,6 +21,39 @@ const (
 	defaultSky        = "mixed"
 )
 
+const (
+	maxPlantCapacityKW              = 100000
+	haurwitzClearSkyIrradianceWm2   = 1098
+	haurwitzAtmosphericAttenuation  = 0.057
+	maxIrradianceWm2                = 1500
+	minTemperatureC                 = -40
+	maxTemperatureC                 = 90
+	cellTemperatureRiseCPerWm2      = 0.03125
+	powerLossFractionPerCellDegreeC = 0.004
+	standardTestCellTemperatureC    = 25
+	standardTestIrradianceWm2       = 1000
+	systemDerateFactor              = 0.96
+)
+
+const (
+	spencerDeclinationMeanRad      = 0.006918
+	spencerDeclinationCos1Rad      = 0.399912
+	spencerDeclinationSin1Rad      = 0.070257
+	spencerDeclinationCos2Rad      = 0.006758
+	spencerDeclinationSin2Rad      = 0.000907
+	spencerDeclinationCos3Rad      = 0.002697
+	spencerDeclinationSin3Rad      = 0.00148
+	equationOfTimeMinutesPerRadian = 229.18
+	spencerEquationOfTimeMeanRad   = 0.000075
+	spencerEquationOfTimeCos1Rad   = 0.001868
+	spencerEquationOfTimeSin1Rad   = 0.032077
+	spencerEquationOfTimeCos2Rad   = 0.014615
+	spencerEquationOfTimeSin2Rad   = 0.040849
+	earthRotationDegreesPerHour    = 15
+	earthRotationMinutesPerDegree  = 4
+	solarNoonHourAngleOffsetDeg    = 180
+)
+
 var errModelConfig = errors.New("invalid solar model configuration")
 var koreaTime = time.FixedZone("KST", 9*3600)
 
@@ -61,7 +94,7 @@ func newSolarTelemetry(c modelConfig, count int) (solarTelemetry, error) {
 	default:
 		return solarTelemetry{}, fmt.Errorf("%w: -sky must be mixed, clear or overcast", errModelConfig)
 	}
-	capacities, err := plantValues("plant-capacity-kw", c.capacityKW, count, math.SmallestNonzeroFloat64, 100000, "in (0, 100000]")
+	capacities, err := plantValues("plant-capacity-kw", c.capacityKW, count, math.SmallestNonzeroFloat64, maxPlantCapacityKW, fmt.Sprintf("in (0, %d]", maxPlantCapacityKW))
 	if err != nil {
 		return solarTelemetry{}, err
 	}
@@ -108,13 +141,13 @@ func (m solarTelemetry) Reading(idx int, id string, _ uint64, t time.Time) (read
 		regional := valueNoise(m.seed, 0, t, 30*time.Minute)
 		local := valueNoise(m.seed, plantHash(id), t, 2*time.Minute)
 		kt := clamp(base+amplitude*(0.7*regional+0.3*local), 0.05, 1)
-		ghi := 1098 * sinAltitude * math.Exp(-0.057/sinAltitude)
-		row.irradianceWm2 = clamp(ghi*kt, 0, 1500)
+		ghi := haurwitzClearSkyIrradianceWm2 * sinAltitude * math.Exp(-haurwitzAtmosphericAttenuation/sinAltitude)
+		row.irradianceWm2 = clamp(ghi*kt, 0, maxIrradianceWm2)
 		row.status = pb.Status_STATUS_OK
 	}
-	row.temperatureC = clamp(ambientTemperature(kst)+row.irradianceWm2*0.03125, -40, 90)
-	efficiency := 1 - 0.004*(row.temperatureC-25)
-	row.powerKw = clamp(plant.capacityKW*(row.irradianceWm2/1000*efficiency*0.96), 0, plant.capacityKW)
+	row.temperatureC = clamp(ambientTemperature(kst)+row.irradianceWm2*cellTemperatureRiseCPerWm2, minTemperatureC, maxTemperatureC)
+	efficiency := 1 - powerLossFractionPerCellDegreeC*(row.temperatureC-standardTestCellTemperatureC)
+	row.powerKw = clamp(plant.capacityKW*(row.irradianceWm2/standardTestIrradianceWm2*efficiency*systemDerateFactor), 0, plant.capacityKW)
 	return row, nil
 }
 
@@ -130,9 +163,9 @@ func solarAltitudeSine(plant solarPlant, utc time.Time) float64 {
 	s1, c1 := math.Sincos(gamma)
 	s2, c2 := math.Sincos(2 * gamma)
 	s3, c3 := math.Sincos(3 * gamma)
-	declination := 0.006918 - 0.399912*c1 + 0.070257*s1 - 0.006758*c2 + 0.000907*s2 - 0.002697*c3 + 0.00148*s3
-	equationOfTime := 229.18 * (0.000075 + 0.001868*c1 - 0.032077*s1 - 0.014615*c2 - 0.040849*s2)
-	hourAngle := (hours*15 + equationOfTime/4 + plant.longitude - 180) * math.Pi / 180
+	declination := spencerDeclinationMeanRad - spencerDeclinationCos1Rad*c1 + spencerDeclinationSin1Rad*s1 - spencerDeclinationCos2Rad*c2 + spencerDeclinationSin2Rad*s2 - spencerDeclinationCos3Rad*c3 + spencerDeclinationSin3Rad*s3
+	equationOfTime := equationOfTimeMinutesPerRadian * (spencerEquationOfTimeMeanRad + spencerEquationOfTimeCos1Rad*c1 - spencerEquationOfTimeSin1Rad*s1 - spencerEquationOfTimeCos2Rad*c2 - spencerEquationOfTimeSin2Rad*s2)
+	hourAngle := (hours*earthRotationDegreesPerHour + equationOfTime/earthRotationMinutesPerDegree + plant.longitude - solarNoonHourAngleOffsetDeg) * math.Pi / 180
 	sinLat, cosLat := math.Sincos(plant.latitude)
 	sinDec, cosDec := math.Sincos(declination)
 	return sinLat*sinDec + cosLat*cosDec*math.Cos(hourAngle)

@@ -23,6 +23,18 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const (
+	embeddedDatasetRowCapacity     = 70000
+	maxReadingPowerKW              = 100000
+	maxSynthBlobBytes              = 65536
+	maxEventsPerBatch              = 10000
+	synthLargeBatchBudgetBytes     = 15 << 20
+	synthLargeEventOverheadBytes   = 256
+	maxSynthSmallSolarPaddingBytes = 256
+	maxIngestRawBatchBytes         = 64 << 20
+	maxIngestWireBatchBytes        = 16 << 20
+)
+
 //go:embed data/plant1_solar.csv
 var embeddedCSV []byte
 
@@ -113,7 +125,7 @@ func loadReadings(csvPath string) ([]reading, error) {
 	if len(header) < 5 {
 		return nil, fmt.Errorf("expected >= 5 columns, got %d", len(header))
 	}
-	out := make([]reading, 0, 70000)
+	out := make([]reading, 0, embeddedDatasetRowCapacity)
 	for {
 		rec, err := cr.Read()
 		if err == io.EOF {
@@ -154,9 +166,9 @@ func loadReadings(csvPath string) ([]reading, error) {
 		}
 		out = append(out, reading{
 			inverterIdx:   idx,
-			powerKw:       clamp(pwr, 0, 100000),
-			irradianceWm2: clamp(irr, 0, 1500),
-			temperatureC:  clamp(temp, -40, 90),
+			powerKw:       clamp(pwr, 0, maxReadingPowerKW),
+			irradianceWm2: clamp(irr, 0, maxIrradianceWm2),
+			temperatureC:  clamp(temp, minTemperatureC, maxTemperatureC),
 			status:        st,
 		})
 	}
@@ -200,13 +212,13 @@ func validateBulk(cfg *config, set map[string]bool) error {
 	if set["synth-blob-bytes"] && cfg.profile != "synth-large" {
 		return fmt.Errorf("-synth-blob-bytes requires -profile synth-large")
 	}
-	if cfg.synthBlobBytes < 1 || cfg.synthBlobBytes > 65536 {
-		return fmt.Errorf("-synth-blob-bytes must be in 1..65536")
+	if cfg.synthBlobBytes < 1 || cfg.synthBlobBytes > maxSynthBlobBytes {
+		return fmt.Errorf("-synth-blob-bytes must be in 1..%d", maxSynthBlobBytes)
 	}
-	if cfg.eventsPerBatch < 1 || cfg.eventsPerBatch > 10000 || cfg.assets < 1 || cfg.plants < 1 ||
+	if cfg.eventsPerBatch < 1 || cfg.eventsPerBatch > maxEventsPerBatch || cfg.assets < 1 || cfg.plants < 1 ||
 		cfg.maxInFlight < 1 || cfg.dryRunBatches < 1 || cfg.interval <= 0 ||
 		cfg.duration < 0 || cfg.warmup < 0 || cfg.grace < 0 || strings.TrimSpace(cfg.assetPrefix) == "" {
-		return fmt.Errorf("bulk requires 1..10000 events per batch, positive counts and interval, nonnegative durations and a nonempty asset prefix")
+		return fmt.Errorf("bulk requires 1..%d events per batch, positive counts and interval, nonnegative durations and a nonempty asset prefix", maxEventsPerBatch)
 	}
 	return nil
 }
@@ -225,7 +237,7 @@ func (cfg config) volumeRate() float64 {
 func (cfg config) batchSize() int {
 	if cfg.profile == "synth-large" {
 		// Leave space for the envelope and zstd overhead inside the 16 MiB wire limit.
-		return max(1, min(cfg.eventsPerBatch, (15<<20)/(cfg.synthBlobBytes+len(cfg.assetPrefix)+len(cfg.producerID)+256)))
+		return max(1, min(cfg.eventsPerBatch, synthLargeBatchBudgetBytes/(cfg.synthBlobBytes+len(cfg.assetPrefix)+len(cfg.producerID)+synthLargeEventOverheadBytes)))
 	}
 	return cfg.eventsPerBatch
 }
@@ -377,7 +389,7 @@ func (e *batchEncoder) nextBatch(ticket bulkTicket, now time.Time) (batchID stri
 		e.wireScratch = e.zw.EncodeAll(raw, e.wireScratch[:0])
 		wire = e.wireScratch
 	}
-	if len(raw) > 64<<20 || len(wire) > 16<<20 {
+	if len(raw) > maxIngestRawBatchBytes || len(wire) > maxIngestWireBatchBytes {
 		return "", 0, nil, fmt.Errorf("batch exceeds ingest size limits, reduce -events-per-batch")
 	}
 	return batchID, len(raw), wire, nil
@@ -404,8 +416,8 @@ func (e *batchEncoder) payload(series readingSeries, rowIndex int, asset string)
 	if err != nil || e.cfg.profile == "solar" {
 		return solar, err
 	}
-	if len(solar) > 256 {
-		return nil, fmt.Errorf("solar row exceeds 256 bytes, reduce -asset-prefix length")
+	if len(solar) > maxSynthSmallSolarPaddingBytes {
+		return nil, fmt.Errorf("solar row exceeds %d bytes, reduce -asset-prefix length", maxSynthSmallSolarPaddingBytes)
 	}
 	return proto.Marshal(&pb.SynthSmall{Value: row.powerKw, Pad: solar})
 }

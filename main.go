@@ -21,6 +21,8 @@ import (
 
 var version = "dev"
 
+const defaultListenAddr = ":8080"
+
 func randHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
@@ -228,13 +230,13 @@ func main() {
 	flag.Float64Var(&cfg.eventsS, "events-s", 0, "events/s per target (rate mode)")
 	flag.StringVar(&cfg.profile, "profile", "synth-small", "bulk profile: solar, synth-small or synth-large")
 	flag.StringVar(&cfg.producerID, "producer-id", "", "batch producer ID (default: solarsim-bulk for bulk, solarsim for fleet)")
-	flag.IntVar(&cfg.synthBlobBytes, "synth-blob-bytes", 4096, "payload blob bytes for synth-large (1..65536)")
+	flag.IntVar(&cfg.synthBlobBytes, "synth-blob-bytes", 4096, fmt.Sprintf("payload blob bytes for synth-large (1..%d)", maxSynthBlobBytes))
 	flag.IntVar(&cfg.plants, "plants", 5000, "simulated plant assets per interval (plant mode)")
 	flag.DurationVar(&cfg.interval, "interval", time.Second, "telemetry emission interval (plant mode)")
 	flag.DurationVar(&cfg.warmup, "warmup", 5*time.Second, "warmup duration")
 	flag.DurationVar(&cfg.duration, "duration", 30*time.Second, "measurement duration (0: run until interrupted)")
 	flag.DurationVar(&cfg.grace, "grace", 15*time.Second, "grace period for in-flight HTTP requests")
-	flag.IntVar(&cfg.eventsPerBatch, "events-per-batch", 1000, "events per EventBatch (1..10000)")
+	flag.IntVar(&cfg.eventsPerBatch, "events-per-batch", 1000, fmt.Sprintf("events per EventBatch (1..%d)", maxEventsPerBatch))
 	flag.IntVar(&cfg.assets, "assets", 22, "number of distinct asset IDs")
 	flag.StringVar(&cfg.assetPrefix, "asset-prefix", "bulk", "routing_key/asset_id prefix (<prefix>-000001 in rate, <prefix>-1 in plant)")
 	flag.IntVar(&cfg.maxInFlight, "max-in-flight", 32, "max concurrent requests per target")
@@ -244,7 +246,7 @@ func main() {
 	var plantIDsRaw string
 	var fleetCfg fleetConfig
 	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")
-	flag.StringVar(&fleetCfg.listen, "listen", ":8080", "comma-separated command/metrics listen addresses (fleet mode)")
+	flag.StringVar(&fleetCfg.listen, "listen", defaultListenAddr, "comma-separated command/metrics listen addresses (fleet mode)")
 	registerModelFlags(flag.CommandLine, &fleetCfg.modelConfig)
 	registerDeliveryFlags(flag.CommandLine, &fleetCfg.deliveryConfig)
 	registerCommandFlags(flag.CommandLine, &fleetCfg.commandConfig)
@@ -302,6 +304,11 @@ func main() {
 		err = runFleet(context.Background(), fleetCfg)
 		if errors.Is(err, errModelConfig) {
 			usageError(err)
+		}
+		var stateErr *stateFileError
+		if errors.As(err, &stateErr) {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 		if err != nil {
 			log.Fatal(err)

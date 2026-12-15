@@ -57,7 +57,9 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 	}
 	f := newFleet(cfg.ids, time.Now)
 	f.configure(cfg.commandConfig, src.plants)
-	f.loadState(cfg.stateFile)
+	if err := f.loadState(cfg.stateFile); err != nil {
+		return err
+	}
 	f.sender = newFleetSender(cfg, f.now)
 	listeners, err := listenFleet(cfg.listen)
 	if err != nil {
