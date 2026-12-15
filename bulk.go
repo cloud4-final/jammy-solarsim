@@ -155,8 +155,8 @@ func loadReadings(csvPath string) ([]reading, error) {
 		out = append(out, reading{
 			inverterIdx:   idx,
 			powerKw:       clamp(pwr, 0, 100000),
-			irradianceWm2: clamp(irr, 0, 1500),
-			temperatureC:  clamp(temp, -40, 90),
+			irradianceWm2: clamp(irr, 0, maxIrradianceWm2),
+			temperatureC:  clamp(temp, minTemperatureC, maxTemperatureC),
 			status:        st,
 		})
 	}
