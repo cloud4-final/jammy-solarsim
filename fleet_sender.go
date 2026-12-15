@@ -111,6 +111,10 @@ type queuedBatch struct {
 type deliveryLane struct {
 	index      int
 	primary    string
+	addrs      []string
+	addrIdx    int
+	retryFirst time.Time
+	probeSeq   int
 	queue      []*queuedBatch
 	inflight   bool
 	retryTimer *time.Timer
@@ -183,13 +187,15 @@ func newFleetSender(cfg fleetConfig, now func() time.Time) *fleetSender {
 		failLogs:            map[logKey]*failLogEntry{},
 		dropLogs:            map[logKey]*dropLogEntry{},
 	}
-	for _, target := range cfg.targets {
-		u, _ := url.Parse(target) // Targets are validated during configuration.
-		s.hosts[target] = u.Host
-		s.stats[u.Host] = &targetStats{
-			set:      "primary",
-			attempts: map[attemptKey]int{},
-			dropped:  map[string]int{},
+	for i := range cfg.targets {
+		for _, target := range cfg.addrsFor(i) {
+			u, _ := url.Parse(target) // Targets are validated during configuration.
+			s.hosts[target] = u.Host
+			s.stats[u.Host] = &targetStats{
+				set:      "primary",
+				attempts: map[attemptKey]int{},
+				dropped:  map[string]int{},
+			}
 		}
 	}
 	for _, target := range cfg.fallback {
@@ -202,7 +208,7 @@ func newFleetSender(cfg fleetConfig, now func() time.Time) *fleetSender {
 		}
 	}
 	for i, target := range cfg.targets {
-		s.lanes = append(s.lanes, &deliveryLane{index: i, primary: target})
+		s.lanes = append(s.lanes, &deliveryLane{index: i, primary: target, addrs: cfg.addrsFor(i)})
 	}
 	return s
 }
@@ -224,7 +230,23 @@ func (s *fleetSender) laneTargetLocked(lane *deliveryLane) string {
 	if s.active == "fallback" && len(s.cfg.fallback) > 0 {
 		return s.cfg.fallback[lane.index%len(s.cfg.fallback)]
 	}
-	return lane.primary
+	return lane.addrs[lane.addrIdx]
+}
+
+func (s *fleetSender) advanceAddrLocked(lane *deliveryLane, now time.Time) {
+	if len(lane.addrs) < 2 {
+		return
+	}
+	lane.addrIdx = (lane.addrIdx + 1) % len(lane.addrs)
+	if lane.addrIdx != 0 {
+		lane.retryFirst = now.Add(s.cfg.probeInterval)
+	}
+}
+
+func (s *fleetSender) retryFirstAddrLocked(lane *deliveryLane, now time.Time) {
+	if lane.addrIdx != 0 && !now.Before(lane.retryFirst) {
+		lane.addrIdx = 0
+	}
 }
 
 func (s *fleetSender) tick(ctx context.Context, batchID string, send func(context.Context, string) sendResult) {
@@ -278,6 +300,7 @@ func (s *fleetSender) kickLaneLocked(ctx context.Context, lane *deliveryLane, no
 	if s.closed || ctx.Err() != nil || lane.inflight {
 		return
 	}
+	s.retryFirstAddrLocked(lane, now)
 	target := s.laneTargetLocked(lane)
 	host := s.hosts[target]
 	s.pruneMaxAgeLocked(lane, host, now)
@@ -349,12 +372,15 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 			lane.hadFailure = false
 		}
 		if s.active == "primary" && len(s.cfg.fallback) > 0 && genBefore == s.generation {
-			s.recordPrimaryResult(target, res.status)
+			s.recordPrimaryResult(lane.primary, res.status)
 		}
 		s.kickLaneLocked(ctx, lane, now)
 	case isRetryableStatus(res.status):
 		code := retryCode(res.status, timedOut)
 		metrics.attempts[attemptKey{"retry", code}]++
+		if res.status == 0 && s.active == "primary" {
+			s.advanceAddrLocked(lane, now)
+		}
 		item.attempts++
 		backoff := s.nextBackoff(item.attempts, res.retryAfter)
 		item.nextAt = now.Add(backoff)
@@ -364,7 +390,7 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 		}
 		s.recordFailLogLocked(host, code, item.batchID, backoff, len(lane.queue), now)
 		if s.active == "primary" && len(s.cfg.fallback) > 0 && genBefore == s.generation {
-			s.recordPrimaryResult(target, res.status)
+			s.recordPrimaryResult(lane.primary, res.status)
 		}
 		s.kickLaneLocked(ctx, lane, now)
 	default:
@@ -373,7 +399,7 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 		s.popQueueItemLocked(lane, item)
 		s.recordDropLocked(host, "rejected", 1, now, false)
 		if s.active == "primary" && len(s.cfg.fallback) > 0 && genBefore == s.generation {
-			s.recordPrimaryResult(target, res.status)
+			s.recordPrimaryResult(lane.primary, res.status)
 		}
 		s.kickLaneLocked(ctx, lane, now)
 	}
@@ -518,22 +544,62 @@ func (s *fleetSender) shutdown(drainTimeout time.Duration, cancelSends context.C
 	s.mu.Unlock()
 }
 
+func (c fleetConfig) addrsFor(i int) []string {
+	addrs := []string{c.targets[i]}
+	if i < len(c.alternates) {
+		addrs = append(addrs, c.alternates[i]...)
+	}
+	return addrs
+}
+
 func validateFleetTargets(cfg fleetConfig) error {
+	var allAddrs []string
+	for i := range cfg.targets {
+		allAddrs = append(allAddrs, cfg.addrsFor(i)...)
+	}
 	for _, target := range cfg.fallback {
-		if slices.Contains(cfg.targets, target) {
+		if slices.Contains(allAddrs, target) {
 			return fmt.Errorf("an ingest URL appears in both -targets and -fallback-targets")
 		}
 	}
-	seenHosts := make(map[string]struct{}, len(cfg.targets)+len(cfg.fallback))
-	for _, target := range slices.Concat(cfg.targets, cfg.fallback) {
+	hostOf := func(target string) (string, error) {
 		u, err := url.Parse(target)
 		if err != nil || u.Host == "" {
-			return fmt.Errorf("invalid target URL %q", target)
+			return "", fmt.Errorf("invalid target URL %q", target)
 		}
-		if _, dup := seenHosts[u.Host]; dup {
-			return fmt.Errorf("duplicate target host %q", u.Host)
+		return u.Host, nil
+	}
+	seenHosts := make(map[string]struct{}, len(cfg.targets)+len(cfg.fallback))
+	for _, target := range slices.Concat(cfg.targets, cfg.fallback) {
+		host, err := hostOf(target)
+		if err != nil {
+			return err
 		}
-		seenHosts[u.Host] = struct{}{}
+		if _, dup := seenHosts[host]; dup {
+			return fmt.Errorf("duplicate target host %q", host)
+		}
+		seenHosts[host] = struct{}{}
+	}
+	fallbackHosts := make(map[string]struct{}, len(cfg.fallback))
+	for _, target := range cfg.fallback {
+		host, _ := hostOf(target)
+		fallbackHosts[host] = struct{}{}
+	}
+	for i := range cfg.targets {
+		ownHosts := make(map[string]struct{})
+		for _, addr := range cfg.addrsFor(i) {
+			host, err := hostOf(addr)
+			if err != nil {
+				return err
+			}
+			if _, dup := ownHosts[host]; dup {
+				return fmt.Errorf("duplicate target host %q", host)
+			}
+			ownHosts[host] = struct{}{}
+			if _, fb := fallbackHosts[host]; fb {
+				return fmt.Errorf("duplicate target host %q", host)
+			}
+		}
 	}
 	return nil
 }
@@ -546,7 +612,9 @@ func (s *fleetSender) probe(ctx context.Context, send func(context.Context, stri
 	}
 
 	probe := &probeCycle{}
-	for _, target := range s.cfg.targets {
+	for _, lane := range s.lanes {
+		target := lane.addrs[lane.probeSeq%len(lane.addrs)]
+		lane.probeSeq++
 		if s.probeInflight[target] {
 			continue
 		}

@@ -27,6 +27,15 @@ func randHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
+func parseTargetURL(item string) (string, bool) {
+	addr := strings.TrimRight(strings.TrimSpace(item), "/")
+	u, err := url.Parse(addr)
+	if err != nil || strings.Contains(addr, "|") || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", false
+	}
+	return addr, true
+}
+
 func parseTargets(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
@@ -34,15 +43,42 @@ func parseTargets(raw string) ([]string, error) {
 	var out []string
 	seen := make(map[string]bool)
 	for item := range strings.SplitSeq(raw, ",") {
-		addr := strings.TrimRight(strings.TrimSpace(item), "/")
-		u, err := url.Parse(addr)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || seen[addr] {
+		addr, ok := parseTargetURL(item)
+		if !ok || seen[addr] {
 			return nil, fmt.Errorf("invalid or duplicate target URL at position %d", len(out)+1)
 		}
 		seen[addr] = true
 		out = append(out, addr)
 	}
 	return out, nil
+}
+
+func parseFleetTargets(raw string) ([]string, [][]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil, nil
+	}
+	var primaries []string
+	var alternates [][]string
+	seenPrimary := make(map[string]bool)
+	for item := range strings.SplitSeq(raw, ",") {
+		var alts []string
+		own := make(map[string]bool)
+		for i, part := range strings.Split(item, "|") {
+			addr, ok := parseTargetURL(part)
+			if !ok || own[addr] || (i == 0 && seenPrimary[addr]) {
+				return nil, nil, fmt.Errorf("invalid or duplicate target URL at position %d", len(primaries)+1)
+			}
+			own[addr] = true
+			if i == 0 {
+				seenPrimary[addr] = true
+				primaries = append(primaries, addr)
+			} else {
+				alts = append(alts, addr)
+			}
+		}
+		alternates = append(alternates, alts)
+	}
+	return primaries, alternates, nil
 }
 
 var modeFlags = map[string]string{
@@ -235,7 +271,14 @@ func main() {
 			usageError(err)
 		}
 	}
-	tgts, err := parseTargets(targetCSV)
+	var tgts []string
+	var alternates [][]string
+	var err error
+	if cfg.mode == "fleet" {
+		tgts, alternates, err = parseFleetTargets(targetCSV)
+	} else {
+		tgts, err = parseTargets(targetCSV)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -248,7 +291,7 @@ func main() {
 		if !set["interval"] {
 			cfg.interval = 5 * time.Second
 		}
-		fleetCfg.targets, fleetCfg.interval = cfg.targets, cfg.interval
+		fleetCfg.targets, fleetCfg.alternates, fleetCfg.interval = cfg.targets, alternates, cfg.interval
 		fleetCfg.compress, fleetCfg.producerID = cfg.compress, cfg.producerID
 		if !set["producer-id"] {
 			fleetCfg.producerID = "solarsim"
