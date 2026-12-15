@@ -22,6 +22,7 @@ const (
 )
 
 const (
+	maxPlantCapacityKW              = 100000
 	haurwitzClearSkyIrradianceWm2   = 1098
 	haurwitzAtmosphericAttenuation  = 0.057
 	maxIrradianceWm2                = 1500
@@ -93,7 +94,7 @@ func newSolarTelemetry(c modelConfig, count int) (solarTelemetry, error) {
 	default:
 		return solarTelemetry{}, fmt.Errorf("%w: -sky must be mixed, clear or overcast", errModelConfig)
 	}
-	capacities, err := plantValues("plant-capacity-kw", c.capacityKW, count, math.SmallestNonzeroFloat64, 100000, "in (0, 100000]")
+	capacities, err := plantValues("plant-capacity-kw", c.capacityKW, count, math.SmallestNonzeroFloat64, maxPlantCapacityKW, fmt.Sprintf("in (0, %d]", maxPlantCapacityKW))
 	if err != nil {
 		return solarTelemetry{}, err
 	}
