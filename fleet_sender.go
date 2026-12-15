@@ -553,25 +553,53 @@ func (c fleetConfig) addrsFor(i int) []string {
 }
 
 func validateFleetTargets(cfg fleetConfig) error {
-	var primaryAddrs []string
+	var allAddrs []string
 	for i := range cfg.targets {
-		primaryAddrs = append(primaryAddrs, cfg.addrsFor(i)...)
+		allAddrs = append(allAddrs, cfg.addrsFor(i)...)
 	}
 	for _, target := range cfg.fallback {
-		if slices.Contains(primaryAddrs, target) {
+		if slices.Contains(allAddrs, target) {
 			return fmt.Errorf("an ingest URL appears in both -targets and -fallback-targets")
 		}
 	}
-	seenHosts := make(map[string]struct{}, len(primaryAddrs)+len(cfg.fallback))
-	for _, target := range slices.Concat(primaryAddrs, cfg.fallback) {
+	hostOf := func(target string) (string, error) {
 		u, err := url.Parse(target)
 		if err != nil || u.Host == "" {
-			return fmt.Errorf("invalid target URL %q", target)
+			return "", fmt.Errorf("invalid target URL %q", target)
 		}
-		if _, dup := seenHosts[u.Host]; dup {
-			return fmt.Errorf("duplicate target host %q", u.Host)
+		return u.Host, nil
+	}
+	seenHosts := make(map[string]struct{}, len(cfg.targets)+len(cfg.fallback))
+	for _, target := range slices.Concat(cfg.targets, cfg.fallback) {
+		host, err := hostOf(target)
+		if err != nil {
+			return err
 		}
-		seenHosts[u.Host] = struct{}{}
+		if _, dup := seenHosts[host]; dup {
+			return fmt.Errorf("duplicate target host %q", host)
+		}
+		seenHosts[host] = struct{}{}
+	}
+	fallbackHosts := make(map[string]struct{}, len(cfg.fallback))
+	for _, target := range cfg.fallback {
+		host, _ := hostOf(target)
+		fallbackHosts[host] = struct{}{}
+	}
+	for i := range cfg.targets {
+		ownHosts := make(map[string]struct{})
+		for _, addr := range cfg.addrsFor(i) {
+			host, err := hostOf(addr)
+			if err != nil {
+				return err
+			}
+			if _, dup := ownHosts[host]; dup {
+				return fmt.Errorf("duplicate target host %q", host)
+			}
+			ownHosts[host] = struct{}{}
+			if _, fb := fallbackHosts[host]; fb {
+				return fmt.Errorf("duplicate target host %q", host)
+			}
+		}
 	}
 	return nil
 }

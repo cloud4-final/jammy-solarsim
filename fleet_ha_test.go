@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -722,12 +723,24 @@ func TestParseFleetTargets(t *testing.T) {
 		t.Fatalf("plain targets: %v %v %v", primaries, alternates, err)
 	}
 	for _, raw := range []string{
-		"http://a|", "|http://a", "http://a||http://b", "http://a|http://a", "http://a,http://b|http://a",
+		"http://a|", "|http://a", "http://a||http://b", "http://a|http://a", "http://a,http://a|http://b", "http://a|http://b,http://a",
 		"http://a|ftp://b", "http://a|notaurl", "http://a,,http://b", "http://a|http://b|http://b",
 	} {
 		if _, _, err := parseFleetTargets(raw); err == nil {
 			t.Errorf("parseFleetTargets(%q) succeeded", raw)
 		}
+	}
+	cross := "http://A:31801|http://B:31801,http://B:31802|http://A:31802"
+	primaries, alternates, err = parseFleetTargets(cross)
+	if err != nil {
+		t.Fatalf("cross config rejected: %v", err)
+	}
+	if !slices.Equal(primaries, []string{"http://A:31801", "http://B:31802"}) ||
+		!slices.Equal(alternates[0], []string{"http://B:31801"}) || !slices.Equal(alternates[1], []string{"http://A:31802"}) {
+		t.Fatalf("cross config parsed as %v %v", primaries, alternates)
+	}
+	if _, _, err := parseFleetTargets("http://a:1|http://x:1,http://b:1|http://x:1"); err != nil {
+		t.Fatalf("shared alternate rejected: %v", err)
 	}
 	if _, err := parseTargets("http://a|http://b"); err == nil {
 		t.Error("parseTargets accepted alternate syntax outside fleet mode")
@@ -745,8 +758,76 @@ func TestFleetValidateTargetsWithAlternates(t *testing.T) {
 		t.Fatalf("alternate overlapping fallback: %v", err)
 	}
 	cfg = base
-	cfg.alternates = [][]string{{"http://a2:2"}, nil}
+	cfg.alternates = [][]string{{"http://a1:1"}, nil}
 	if err := validateFleetTargets(cfg); err == nil || !strings.Contains(err.Error(), "duplicate target host") {
-		t.Fatalf("alternate duplicating another target: %v", err)
+		t.Fatalf("alternate equal to own primary: %v", err)
+	}
+	cfg = base
+	cfg.alternates = [][]string{{"http://main:1", "http://main:1"}, nil}
+	if err := validateFleetTargets(cfg); err == nil || !strings.Contains(err.Error(), "duplicate target host") {
+		t.Fatalf("alternate repeated inside one target: %v", err)
+	}
+	cfg = base
+	cfg.targets = []string{"http://a1:1", "http://a1:1"}
+	if err := validateFleetTargets(cfg); err == nil || !strings.Contains(err.Error(), `duplicate target host "a1:1"`) {
+		t.Fatalf("same primary twice: %v", err)
+	}
+	cfg = base
+	cfg.fallback = []string{"http://main:1"}
+	cfg.alternates = [][]string{{"http://other:1"}, {"http://main:1"}}
+	if err := validateFleetTargets(cfg); err == nil {
+		t.Fatalf("alternate overlapping fallback host accepted")
+	}
+	cfg = base
+	cfg.alternates = [][]string{{"http://x:1"}, {"http://x:1"}}
+	if err := validateFleetTargets(cfg); err != nil {
+		t.Fatalf("shared alternate across targets: %v", err)
+	}
+}
+
+func TestFleetValidateCrossAddressTargets(t *testing.T) {
+	cfg := fleetConfig{
+		targets:    []string{"http://A:31801", "http://B:31802"},
+		alternates: [][]string{{"http://B:31801"}, {"http://A:31802"}},
+	}
+	cfg.fallback = []string{"http://backup:31801"}
+	if err := validateFleetTargets(cfg); err != nil {
+		t.Fatalf("cross config: %v", err)
+	}
+}
+
+func TestFleetCrossAddressHostDown(t *testing.T) {
+	const a1, a2, b1, b2 = "http://A:31801", "http://A:31802", "http://B:31801", "http://B:31802"
+	cfg := alternateConfig([]string{a1, b2}, [][]string{{b1}, {a2}}, 40*time.Millisecond)
+	if err := validateFleetTargets(cfg); err != nil {
+		t.Fatal(err)
+	}
+	s := newFleetSender(cfg, time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+	rec := newAddrRecorder()
+	rec.setDown(a1, true)
+	rec.setDown(a2, true)
+
+	for i := 1; i <= 3; i++ {
+		s.tick(ctx, fmt.Sprintf("b%d", i), rec.send)
+		waitFor(t, "target 1 via B", func() bool { return rec.acceptedCount(b1) == i })
+		waitFor(t, "target 2 on primary", func() bool { return rec.acceptedCount(b2) == i })
+	}
+	if rec.callCount(a1) != 1 || rec.acceptedCount(a1) != 0 || rec.callCount(a2) != 0 || laneAddrIdx(s, 0) != 1 || laneAddrIdx(s, 1) != 0 {
+		t.Fatalf("a1 calls=%d a2 calls=%d idx=%d,%d", rec.callCount(a1), rec.callCount(a2), laneAddrIdx(s, 0), laneAddrIdx(s, 1))
+	}
+	if s.activeSet() != "primary" {
+		t.Fatalf("set=%s", s.activeSet())
+	}
+
+	rec.setDown(a1, false)
+	rec.setDown(a2, false)
+	time.Sleep(60 * time.Millisecond)
+	s.tick(ctx, "b4", rec.send)
+	waitFor(t, "return to primary", func() bool { return rec.acceptedCount(a1) == 1 })
+	waitFor(t, "target 2 still primary", func() bool { return rec.acceptedCount(b2) == 4 })
+	if rec.acceptedCount(b1) != 3 || laneAddrIdx(s, 0) != 0 {
+		t.Fatalf("b1=%d idx=%d", rec.acceptedCount(b1), laneAddrIdx(s, 0))
 	}
 }

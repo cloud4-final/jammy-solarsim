@@ -59,16 +59,18 @@ func parseFleetTargets(raw string) ([]string, [][]string, error) {
 	}
 	var primaries []string
 	var alternates [][]string
-	seen := make(map[string]bool)
+	seenPrimary := make(map[string]bool)
 	for item := range strings.SplitSeq(raw, ",") {
 		var alts []string
+		own := make(map[string]bool)
 		for i, part := range strings.Split(item, "|") {
 			addr, ok := parseTargetURL(part)
-			if !ok || seen[addr] {
+			if !ok || own[addr] || (i == 0 && seenPrimary[addr]) {
 				return nil, nil, fmt.Errorf("invalid or duplicate target URL at position %d", len(primaries)+1)
 			}
-			seen[addr] = true
+			own[addr] = true
 			if i == 0 {
+				seenPrimary[addr] = true
 				primaries = append(primaries, addr)
 			} else {
 				alts = append(alts, addr)
