@@ -20,6 +20,14 @@ import (
 	"time"
 )
 
+const (
+	defaultSendTimeout         = 5 * time.Second
+	defaultRetryBufferBatches  = 720
+	defaultRetryMaxAge         = time.Hour
+	defaultRetryBackoffMax     = 30 * time.Second
+	sendLogSuppressionInterval = 60 * time.Second
+)
+
 type deliveryConfig struct {
 	fallback        []string
 	sendTimeout     time.Duration
@@ -33,12 +41,12 @@ type deliveryConfig struct {
 
 func registerDeliveryFlags(fs *flag.FlagSet, c *deliveryConfig) {
 	fs.StringVar(&c.fallbackCSV, "fallback-targets", "", "comma-separated fallback ingest base URLs (fleet mode)")
-	fs.DurationVar(&c.sendTimeout, "send-timeout", 5*time.Second, "per-target request timeout (fleet mode)")
+	fs.DurationVar(&c.sendTimeout, "send-timeout", defaultSendTimeout, "per-target request timeout (fleet mode)")
 	fs.IntVar(&c.failoverAfter, "failover-after", 3, "consecutive failed sends required for every primary URL before failover")
 	fs.DurationVar(&c.probeInterval, "probe-interval", 15*time.Second, "primary probe interval while on fallback")
-	fs.IntVar(&c.retryBuffer, "retry-buffer", 720, "per-lane retry queue capacity in batches (fleet mode)")
-	fs.DurationVar(&c.retryMaxAge, "retry-max-age", time.Hour, "maximum age of queued batches before dropping (fleet mode)")
-	fs.DurationVar(&c.retryBackoffMax, "retry-backoff-max", 30*time.Second, "maximum retry backoff duration (fleet mode)")
+	fs.IntVar(&c.retryBuffer, "retry-buffer", defaultRetryBufferBatches, "per-lane retry queue capacity in batches (fleet mode)")
+	fs.DurationVar(&c.retryMaxAge, "retry-max-age", defaultRetryMaxAge, "maximum age of queued batches before dropping (fleet mode)")
+	fs.DurationVar(&c.retryBackoffMax, "retry-backoff-max", defaultRetryBackoffMax, "maximum retry backoff duration (fleet mode)")
 }
 
 type sendResult struct {
@@ -167,16 +175,16 @@ type fleetSender struct {
 
 func newFleetSender(cfg fleetConfig, now func() time.Time) *fleetSender {
 	if cfg.sendTimeout <= 0 {
-		cfg.sendTimeout = 5 * time.Second
+		cfg.sendTimeout = defaultSendTimeout
 	}
 	if cfg.retryBuffer <= 0 {
-		cfg.retryBuffer = 720
+		cfg.retryBuffer = defaultRetryBufferBatches
 	}
 	if cfg.retryMaxAge <= 0 {
-		cfg.retryMaxAge = time.Hour
+		cfg.retryMaxAge = defaultRetryMaxAge
 	}
 	if cfg.retryBackoffMax <= 0 {
-		cfg.retryBackoffMax = 30 * time.Second
+		cfg.retryBackoffMax = defaultRetryBackoffMax
 	}
 	s := &fleetSender{
 		cfg: cfg, now: now, active: "primary",
@@ -460,7 +468,7 @@ func (s *fleetSender) recordFailLogLocked(host, code, batchID string, retryIn ti
 		entry = &failLogEntry{}
 		s.failLogs[key] = entry
 	}
-	if entry.lastLogged.IsZero() || now.Sub(entry.lastLogged) >= 60*time.Second {
+	if entry.lastLogged.IsZero() || now.Sub(entry.lastLogged) >= sendLogSuppressionInterval {
 		log.Printf("solarsim send failed target=%s code=%s batch=%s retry_in=%s queued=%d suppressed=%d",
 			host, code, batchID, retryIn.Round(time.Millisecond), queued, entry.suppressed)
 		entry.lastLogged = now
@@ -481,7 +489,7 @@ func (s *fleetSender) recordDropLocked(host, reason string, count int, now time.
 		s.dropLogs[key] = entry
 	}
 	entry.pending += count
-	if forceLog || entry.lastLogged.IsZero() || now.Sub(entry.lastLogged) >= 60*time.Second {
+	if forceLog || entry.lastLogged.IsZero() || now.Sub(entry.lastLogged) >= sendLogSuppressionInterval {
 		log.Printf("solarsim dropped target=%s reason=%s count=%d", host, reason, entry.pending)
 		entry.lastLogged = now
 		entry.pending = 0
