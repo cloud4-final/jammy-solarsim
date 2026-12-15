@@ -10,6 +10,7 @@ import (
 type fleetConfig struct {
 	ids        []string
 	targets    []string
+	alternates [][]string
 	listen     string
 	interval   time.Duration
 	compress   string

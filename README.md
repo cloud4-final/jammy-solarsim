@@ -64,6 +64,7 @@ Fleet은 primary 대상마다 전송 lane을 두고 같은 배치를 보냅니�
 | --- | --- | --- |
 | `-targets '<ingest-a1-url>,<ingest-a2-url>'` | 두 대상에 같은 배치 전송. 두 경로에서 저장될 수 있음 | fallback 목록을 비워 두면 각 기본 대상에서 재시도 |
 | `-targets '<ingest-a1-url>' -fallback-targets '<ingest-a2-url>'` | 한 대상에 전송 | 기본 대상에서 연속 실패 기준(기본 3회)에 도달하면 fallback으로 전환 |
+| `-targets '<ingest-a1-url>\|<alternate-url>[\|<alternate-url2>],<ingest-a2-url>'` (fleet 전용) | 대상마다 `\|`로 대체 주소를 지정. 같은 배치는 대상당 한 주소로만 전송 | 연결 수준 오류(dial·timeout·no route)가 나면 같은 대상의 다음 주소로 바꿔 재시도하고 `-probe-interval`마다 첫 주소를 다시 시도. HTTP 5xx는 주소를 바꾸지 않음. 어느 주소로든 202를 받으면 연속 실패 횟수를 초기화하고, fallback 중 probe는 주소를 번갈아 시도 |
 
 `-send-timeout` 기본값은 `5s`, `-failover-after`는 `3`, `-probe-interval`은 `15s`입니다. 재시도도 연속 실패 횟수에 포함합니다. Probe가 연속 두 번 성공하면 primary로 복귀합니다. `-compress zstd`는 fleet에도 적용됩니다.
 

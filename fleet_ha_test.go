@@ -5,7 +5,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -501,5 +504,249 @@ func TestFleetIncompleteAcceptedResponseTriggersFailover(t *testing.T) {
 				t.Fatal("incomplete 202 responses and peer 503s did not trigger fallback")
 			}
 		})
+	}
+}
+
+type addrRecorder struct {
+	mu       sync.Mutex
+	calls    map[string]int
+	accepted map[string]int
+	down     map[string]bool
+	status   map[string]int
+}
+
+func newAddrRecorder() *addrRecorder {
+	return &addrRecorder{calls: map[string]int{}, accepted: map[string]int{}, down: map[string]bool{}, status: map[string]int{}}
+}
+
+func (r *addrRecorder) setDown(addr string, down bool) {
+	r.mu.Lock()
+	r.down[addr] = down
+	r.mu.Unlock()
+}
+
+func (r *addrRecorder) send(_ context.Context, target string) sendResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls[target]++
+	if r.down[target] {
+		return sendResult{}
+	}
+	if code := r.status[target]; code != 0 {
+		r.status[target] = 0
+		return sendResult{status: code}
+	}
+	r.accepted[target]++
+	return sendResult{status: 202}
+}
+
+func (r *addrRecorder) acceptedCount(addr string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.accepted[addr]
+}
+
+func (r *addrRecorder) callCount(addr string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[addr]
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func alternateConfig(targets []string, alternates [][]string, probe time.Duration) fleetConfig {
+	return fleetConfig{
+		deliveryConfig: deliveryConfig{
+			fallback:        []string{"http://backup"},
+			sendTimeout:     time.Second,
+			failoverAfter:   2,
+			probeInterval:   probe,
+			retryBackoffMax: 5 * time.Millisecond,
+		},
+		targets:    targets,
+		alternates: alternates,
+	}
+}
+
+func laneAddrIdx(s *fleetSender, i int) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lanes[i].addrIdx
+}
+
+func TestFleetAlternateUsedAfterDialFailure(t *testing.T) {
+	s := newFleetSender(alternateConfig([]string{"http://a1"}, [][]string{{"http://main"}}, time.Hour), time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+	rec := newAddrRecorder()
+	rec.setDown("http://a1", true)
+
+	s.tick(ctx, "b1", rec.send)
+	waitFor(t, "alternate delivery", func() bool { return rec.acceptedCount("http://main") == 1 })
+	if rec.callCount("http://a1") != 1 || laneAddrIdx(s, 0) != 1 {
+		t.Fatalf("a1 calls=%d addrIdx=%d want 1 and 1", rec.callCount("http://a1"), laneAddrIdx(s, 0))
+	}
+	s.tick(ctx, "b2", rec.send)
+	waitFor(t, "second alternate delivery", func() bool { return rec.acceptedCount("http://main") == 2 })
+	if rec.callCount("http://a1") != 1 {
+		t.Fatalf("a1 retried before probe interval: calls=%d", rec.callCount("http://a1"))
+	}
+	if s.activeSet() != "primary" {
+		t.Fatalf("alternate success must not trigger fallback, set=%s", s.activeSet())
+	}
+}
+
+func TestFleetAlternateReturnsToPrimaryAfterRecovery(t *testing.T) {
+	s := newFleetSender(alternateConfig([]string{"http://a1"}, [][]string{{"http://main"}}, 40*time.Millisecond), time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+	rec := newAddrRecorder()
+	rec.setDown("http://a1", true)
+
+	s.tick(ctx, "b1", rec.send)
+	waitFor(t, "alternate delivery", func() bool { return rec.acceptedCount("http://main") == 1 })
+	rec.setDown("http://a1", false)
+	time.Sleep(60 * time.Millisecond)
+	s.tick(ctx, "b2", rec.send)
+	waitFor(t, "primary delivery", func() bool { return rec.acceptedCount("http://a1") == 1 })
+	if laneAddrIdx(s, 0) != 0 || rec.acceptedCount("http://main") != 1 {
+		t.Fatalf("addrIdx=%d main accepted=%d want 0 and 1", laneAddrIdx(s, 0), rec.acceptedCount("http://main"))
+	}
+}
+
+func TestFleetAlternateStillFailingPrimaryRotatesBack(t *testing.T) {
+	cfg := alternateConfig([]string{"http://a1"}, [][]string{{"http://m1", "http://m2"}}, 20*time.Millisecond)
+	cfg.failoverAfter = 10
+	s := newFleetSender(cfg, time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+	rec := newAddrRecorder()
+	rec.setDown("http://a1", true)
+	rec.setDown("http://m1", true)
+
+	s.tick(ctx, "b1", rec.send)
+	waitFor(t, "second alternate delivery", func() bool { return rec.acceptedCount("http://m2") == 1 })
+	if rec.callCount("http://a1") != 1 || rec.callCount("http://m1") != 1 {
+		t.Fatalf("a1=%d m1=%d want one attempt each", rec.callCount("http://a1"), rec.callCount("http://m1"))
+	}
+}
+
+func TestFleetAlternateNoDuplicateDelivery(t *testing.T) {
+	s := newFleetSender(alternateConfig([]string{"http://a1", "http://a2"}, [][]string{{"http://main1"}, {"http://main2"}}, 30*time.Millisecond), time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+	rec := newAddrRecorder()
+	rec.setDown("http://a1", true)
+
+	for i := range 6 {
+		s.tick(ctx, "batch"+strconv.Itoa(i), rec.send)
+		time.Sleep(15 * time.Millisecond)
+	}
+	waitFor(t, "all batches delivered", func() bool {
+		return rec.acceptedCount("http://a1")+rec.acceptedCount("http://main1") == 6 && rec.acceptedCount("http://a2") == 6
+	})
+	if rec.acceptedCount("http://main2") != 0 {
+		t.Fatalf("alternate of healthy target used: %d", rec.acceptedCount("http://main2"))
+	}
+}
+
+func TestFleetAlternateNotUsedOnHTTP5xx(t *testing.T) {
+	s := newFleetSender(alternateConfig([]string{"http://a1"}, [][]string{{"http://main"}}, time.Hour), time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+	rec := newAddrRecorder()
+	rec.status["http://a1"] = 503
+
+	s.tick(ctx, "b1", rec.send)
+	waitFor(t, "retry on primary", func() bool { return rec.acceptedCount("http://a1") == 1 })
+	if rec.callCount("http://main") != 0 || laneAddrIdx(s, 0) != 0 {
+		t.Fatalf("5xx switched address: main calls=%d addrIdx=%d", rec.callCount("http://main"), laneAddrIdx(s, 0))
+	}
+}
+
+func TestFleetAlternatePartialFailureStillNoFailover(t *testing.T) {
+	s := newFleetSender(alternateConfig([]string{"http://healthy", "http://failed"}, [][]string{nil, {"http://failedalt"}}, time.Hour), time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+	rec := newAddrRecorder()
+	rec.setDown("http://failed", true)
+	rec.setDown("http://failedalt", true)
+
+	for i := range 3 {
+		s.tick(ctx, "batch"+strconv.Itoa(i), rec.send)
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitFor(t, "healthy deliveries", func() bool { return rec.acceptedCount("http://healthy") == 3 })
+	waitFor(t, "failed target attempts", func() bool {
+		return rec.callCount("http://failed")+rec.callCount("http://failedalt") >= 4
+	})
+	if s.activeSet() != "primary" {
+		t.Fatalf("partial failure moved to %s", s.activeSet())
+	}
+}
+
+func TestFleetAlternateAllFailTriggersFailover(t *testing.T) {
+	s := newFleetSender(alternateConfig([]string{"http://a1"}, [][]string{{"http://main"}}, time.Hour), time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { s.shutdown(0, cancel) }()
+	rec := newAddrRecorder()
+	rec.setDown("http://a1", true)
+	rec.setDown("http://main", true)
+
+	s.tick(ctx, "b1", rec.send)
+	waitFor(t, "fallback", func() bool { return s.activeSet() == "fallback" })
+}
+
+func TestParseFleetTargets(t *testing.T) {
+	primaries, alternates, err := parseFleetTargets(" http://a1:31801/ | http://main:31801 | http://m2:1 , http://a2:31802 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(primaries, []string{"http://a1:31801", "http://a2:31802"}) {
+		t.Fatalf("primaries=%v", primaries)
+	}
+	if len(alternates) != 2 || !slices.Equal(alternates[0], []string{"http://main:31801", "http://m2:1"}) || len(alternates[1]) != 0 {
+		t.Fatalf("alternates=%v", alternates)
+	}
+	primaries, alternates, err = parseFleetTargets("http://a,http://b")
+	if err != nil || len(primaries) != 2 || len(alternates[0]) != 0 || len(alternates[1]) != 0 {
+		t.Fatalf("plain targets: %v %v %v", primaries, alternates, err)
+	}
+	for _, raw := range []string{
+		"http://a|", "|http://a", "http://a||http://b", "http://a|http://a", "http://a,http://b|http://a",
+		"http://a|ftp://b", "http://a|notaurl", "http://a,,http://b", "http://a|http://b|http://b",
+	} {
+		if _, _, err := parseFleetTargets(raw); err == nil {
+			t.Errorf("parseFleetTargets(%q) succeeded", raw)
+		}
+	}
+	if _, err := parseTargets("http://a|http://b"); err == nil {
+		t.Error("parseTargets accepted alternate syntax outside fleet mode")
+	}
+}
+
+func TestFleetValidateTargetsWithAlternates(t *testing.T) {
+	base := fleetConfig{targets: []string{"http://a1:1", "http://a2:2"}, alternates: [][]string{{"http://main:1"}, {"http://main:2"}}}
+	if err := validateFleetTargets(base); err != nil {
+		t.Fatalf("same host with different ports: %v", err)
+	}
+	cfg := base
+	cfg.fallback = []string{"http://main:2"}
+	if err := validateFleetTargets(cfg); err == nil || !strings.Contains(err.Error(), "both -targets and -fallback-targets") {
+		t.Fatalf("alternate overlapping fallback: %v", err)
+	}
+	cfg = base
+	cfg.alternates = [][]string{{"http://a2:2"}, nil}
+	if err := validateFleetTargets(cfg); err == nil || !strings.Contains(err.Error(), "duplicate target host") {
+		t.Fatalf("alternate duplicating another target: %v", err)
 	}
 }
