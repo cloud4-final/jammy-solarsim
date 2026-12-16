@@ -53,6 +53,7 @@ type sendResult struct {
 	status     int
 	retryAfter time.Duration
 	timeout    bool
+	responded  bool
 }
 
 func isTimeoutError(ctx context.Context, err error) bool {
@@ -73,7 +74,7 @@ func sendFleetBatch(ctx context.Context, client *http.Client, target, compress s
 	}
 	defer resp.Body.Close()
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil || ctx.Err() != nil {
-		return sendResult{timeout: isTimeoutError(ctx, err)}
+		return sendResult{timeout: isTimeoutError(ctx, err), responded: true}
 	}
 	result := sendResult{status: resp.StatusCode}
 	if seconds, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 64); err == nil && seconds > 0 && seconds <= math.MaxInt64/int64(time.Second) {
@@ -241,20 +242,15 @@ func (s *fleetSender) laneTargetLocked(lane *deliveryLane) string {
 	return lane.addrs[lane.addrIdx]
 }
 
-func (s *fleetSender) advanceAddrLocked(lane *deliveryLane, now time.Time) {
-	if len(lane.addrs) < 2 {
-		return
+func (s *fleetSender) attemptTargetsLocked(lane *deliveryLane, now time.Time) []string {
+	if s.active == "fallback" && len(s.cfg.fallback) > 0 {
+		return []string{s.laneTargetLocked(lane)}
 	}
-	lane.addrIdx = (lane.addrIdx + 1) % len(lane.addrs)
-	if lane.addrIdx != 0 {
-		lane.retryFirst = now.Add(s.cfg.probeInterval)
+	start := lane.addrIdx
+	if start != 0 && !now.Before(lane.retryFirst) {
+		start = 0
 	}
-}
-
-func (s *fleetSender) retryFirstAddrLocked(lane *deliveryLane, now time.Time) {
-	if lane.addrIdx != 0 && !now.Before(lane.retryFirst) {
-		lane.addrIdx = 0
-	}
+	return slices.Concat(lane.addrs[start:], lane.addrs[:start])
 }
 
 func (s *fleetSender) tick(ctx context.Context, batchID string, send func(context.Context, string) sendResult) {
@@ -308,7 +304,6 @@ func (s *fleetSender) kickLaneLocked(ctx context.Context, lane *deliveryLane, no
 	if s.closed || ctx.Err() != nil || lane.inflight {
 		return
 	}
-	s.retryFirstAddrLocked(lane, now)
 	target := s.laneTargetLocked(lane)
 	host := s.hosts[target]
 	s.pruneMaxAgeLocked(lane, host, now)
@@ -324,7 +319,7 @@ func (s *fleetSender) kickLaneLocked(ctx context.Context, lane *deliveryLane, no
 	s.stopLaneTimerLocked(lane)
 	lane.inflight = true
 	s.work.Add(1)
-	go s.sendLaneAttempt(ctx, lane, head, target)
+	go s.sendLaneAttempt(ctx, lane, head, s.attemptTargetsLocked(lane, now))
 }
 
 func (s *fleetSender) scheduleRetryLocked(ctx context.Context, lane *deliveryLane, delay time.Duration) {
@@ -353,12 +348,25 @@ func (s *fleetSender) stopLaneTimerLocked(lane *deliveryLane) {
 	}
 }
 
-func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, item *queuedBatch, target string) {
+func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, item *queuedBatch, targets []string) {
 	defer s.work.Done()
-	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.sendTimeout)
-	res := item.send(reqCtx, target)
-	timedOut := res.status == 0 && (res.timeout || errors.Is(reqCtx.Err(), context.DeadlineExceeded))
-	cancel()
+	var target string
+	var res sendResult
+	var timedOut, reached bool
+	for i := range targets {
+		target = targets[i]
+		reqCtx, cancel := context.WithTimeout(ctx, s.cfg.sendTimeout)
+		res = item.send(reqCtx, target)
+		timedOut = res.status == 0 && (res.timeout || errors.Is(reqCtx.Err(), context.DeadlineExceeded))
+		cancel()
+		reached = res.status != 0 || res.responded
+		if reached || i == len(targets)-1 || ctx.Err() != nil {
+			break
+		}
+		s.mu.Lock()
+		s.stats[s.hosts[target]].attempts[attemptKey{"retry", retryCode(res.status, timedOut)}]++
+		s.mu.Unlock()
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -367,6 +375,14 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 	host := s.hosts[target]
 	metrics := s.stats[host]
 	genBefore := s.generation
+	if idx := slices.Index(lane.addrs, target); idx >= 0 {
+		if slices.Contains(targets[:slices.Index(targets, target)+1], lane.primary) {
+			lane.retryFirst = now.Add(s.cfg.probeInterval)
+		}
+		if reached {
+			lane.addrIdx = idx
+		}
+	}
 
 	switch {
 	case res.status == http.StatusAccepted:
@@ -386,9 +402,6 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 	case isRetryableStatus(res.status):
 		code := retryCode(res.status, timedOut)
 		metrics.attempts[attemptKey{"retry", code}]++
-		if res.status == 0 && s.active == "primary" {
-			s.advanceAddrLocked(lane, now)
-		}
 		item.attempts++
 		backoff := s.nextBackoff(item.attempts, res.retryAfter)
 		item.nextAt = now.Add(backoff)
