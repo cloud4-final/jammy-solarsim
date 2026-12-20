@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -89,5 +90,85 @@ func TestFleetFailoverConfirmationSeparatesThrottleAndRejection(t *testing.T) {
 	if s.active != "primary" || s.failoverChecking || s.consecutiveFailures[a1] != 0 ||
 		s.consecutiveFailures[a2] != 0 || len(s.lanes[0].queue) != 0 || len(s.lanes[1].queue) != 1 {
 		t.Fatal("permanent rejection or rate limiting was treated as a site outage")
+	}
+}
+
+func TestFleetFailoverConfirmationKeepsSlowPrimaryWithAlternate(t *testing.T) {
+	const a, alt = "http://a1", "http://a1-alt"
+	cfg := alternateConfig([]string{a}, [][]string{{alt}}, time.Hour)
+	cfg.confirmFailover = true
+	cfg.failoverAfter = 1
+	cfg.sendTimeout = 400 * time.Millisecond
+	cfg.retryBackoffMax = time.Hour
+	s := newFleetSender(cfg, time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer s.shutdown(0, cancel)
+	var mu sync.Mutex
+	calls := 0
+	s.tick(ctx, "slow-primary", func(request context.Context, _ string) sendResult {
+		mu.Lock()
+		calls++
+		first := calls == 1
+		mu.Unlock()
+		if first {
+			return sendResult{status: http.StatusServiceUnavailable}
+		}
+		select {
+		case <-time.After(300 * time.Millisecond):
+			return sendResult{status: http.StatusAccepted}
+		case <-request.Done():
+			return sendResult{timeout: true}
+		}
+	})
+	waitFor(t, "confirmation to finish", func() bool {
+		mu.Lock()
+		rechecked := calls >= 2
+		mu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return rechecked && !s.failoverChecking
+	})
+	if s.activeSet() != "primary" {
+		t.Fatal("slow but alive primary should be retained")
+	}
+}
+
+func TestFleetStaleThrottleKeepsRetryAfter(t *testing.T) {
+	for _, confirm := range []bool{false, true} {
+		name := "confirm-off"
+		if confirm {
+			name = "confirm-on"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := alternateConfig([]string{"http://a1"}, nil, time.Hour)
+			cfg.confirmFailover = confirm
+			s := newFleetSender(cfg, time.Now)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer s.shutdown(0, cancel)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			var calls atomic.Int32
+			s.tick(ctx, "stale-throttle", func(context.Context, string) sendResult {
+				calls.Add(1)
+				once.Do(func() { close(started) })
+				<-release
+				return sendResult{status: http.StatusTooManyRequests, retryAfter: time.Minute}
+			})
+			<-started
+			s.mu.Lock()
+			s.transition("fallback")
+			s.mu.Unlock()
+			close(release)
+			waitForLanesIdle(t, s)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if wait := time.Until(s.lanes[0].queue[0].nextAt); wait < 30*time.Second {
+				t.Fatalf("stale 429 lost Retry-After: next retry in %s", wait)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("stale 429 was resent immediately: calls=%d", got)
+			}
+		})
 	}
 }
