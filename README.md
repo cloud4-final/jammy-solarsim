@@ -132,3 +132,7 @@ Bulk는 `~/.config/solarsim/bulk-example.env`를 `bulk-<이름>.env`로 복사�
 - `jammy_plantsim_commands_total{result}`는 명령 응답을, `jammy_solarsim_build_info{version,revision}`는 빌드 정보를 표시합니다.
 
 `target` 라벨에는 URL의 host와 명시된 포트만 포함합니다.
+
+### Fleet 거점 전환 재확인
+
+fleet에서 `-confirm-failover`를 선택하면 네트워크 실패, 408 및 5xx만 거점 장애 횟수로 셉니다. 입력 거절과 429는 거점 장애 횟수를 초기화하며, 429의 재시도에는 기존 `Retry-After` 규칙을 사용합니다. 모든 primary 차선이 실패 기준에 도달하면 한 회차를 병렬로 더 확인합니다. 이 확인은 이미 대기 중인 같은 배치를 사용하고 총 `-send-timeout` 안에서 primary와 대체 주소를 확인합니다. 하나라도 수신 가능하면 primary를 유지합니다. 확인 요청과 이후 재시도는 같은 ID를 사용할 수 있으므로 수신 중복 처리가 필요합니다. 설정을 생략하면 기존 전환 기준을 사용합니다.
