@@ -29,6 +29,7 @@ const (
 )
 
 type deliveryConfig struct {
+	confirmFailover bool
 	fallback        []string
 	sendTimeout     time.Duration
 	failoverAfter   int
@@ -44,6 +45,7 @@ type deliveryConfig struct {
 func registerDeliveryFlags(fs *flag.FlagSet, c *deliveryConfig) {
 	fs.StringVar(&c.fallbackCSV, "fallback-targets", "", "comma-separated fallback ingest base URLs (fleet mode)")
 	fs.DurationVar(&c.sendTimeout, "send-timeout", defaultSendTimeout, "per-target request timeout (fleet mode)")
+	fs.BoolVar(&c.confirmFailover, "confirm-failover", false, "recheck primary destinations before switching to fallback (fleet mode)")
 	fs.IntVar(&c.failoverAfter, "failover-after", 3, "consecutive failed sends required for every primary URL before failover")
 	fs.DurationVar(&c.probeInterval, "probe-interval", 15*time.Second, "primary probe interval while on fallback")
 	fs.IntVar(&c.retryBuffer, "retry-buffer", defaultRetryBufferBatches, "per-lane retry queue capacity in batches (fleet mode)")
@@ -164,6 +166,7 @@ type fleetSender struct {
 	active              string
 	generation          uint64
 	consecutiveFailures map[string]int
+	failoverChecking    bool
 	probeSuccesses      int
 	probes              []*probeCycle
 	probeInflight       map[string]bool
@@ -332,7 +335,7 @@ func (s *fleetSender) kickLaneLocked(ctx context.Context, lane *deliveryLane, no
 	s.stopLaneTimerLocked(lane)
 	lane.inflight = true
 	s.work.Add(1)
-	go s.sendLaneAttempt(ctx, lane, head, s.attemptTargetsLocked(lane, now))
+	go s.sendLaneAttempt(ctx, lane, head, s.attemptTargetsLocked(lane, now), s.generation, s.active == "primary")
 }
 
 func (s *fleetSender) scheduleRetryLocked(ctx context.Context, lane *deliveryLane, delay time.Duration) {
@@ -361,7 +364,7 @@ func (s *fleetSender) stopLaneTimerLocked(lane *deliveryLane) {
 	}
 }
 
-func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, item *queuedBatch, targets []string) {
+func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, item *queuedBatch, targets []string, generation uint64, primary bool) {
 	defer s.work.Done()
 	var target string
 	var res sendResult
@@ -387,7 +390,6 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 	now := s.now()
 	host := s.hosts[target]
 	metrics := s.stats[host]
-	genBefore := s.generation
 	if idx := slices.Index(lane.addrs, target); idx >= 0 {
 		if slices.Contains(targets[:slices.Index(targets, target)+1], lane.primary) {
 			lane.retryFirst = now.Add(s.cfg.probeInterval)
@@ -411,9 +413,7 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 				host, now.Sub(lane.failedAt).Round(time.Millisecond), len(lane.queue))
 			lane.hadFailure = false
 		}
-		if s.active == "primary" && len(s.cfg.fallback) > 0 && genBefore == s.generation {
-			s.recordPrimaryResult(lane.primary, res.status)
-		}
+		s.observePrimaryResultLocked(ctx, lane.primary, res.status, generation, primary, item)
 		s.kickLaneLocked(ctx, lane, now)
 	case isRetryableStatus(res.status):
 		code := retryCode(res.status, timedOut)
@@ -421,14 +421,15 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 		item.attempts++
 		backoff := s.nextBackoff(item.attempts, res.retryAfter)
 		item.nextAt = now.Add(backoff)
+		if generation != s.generation && s.cfg.confirmFailover && res.retryAfter == 0 {
+			item.nextAt = time.Time{}
+		}
 		if !lane.hadFailure {
 			lane.hadFailure = true
 			lane.failedAt = now
 		}
 		s.recordFailLogLocked(host, code, item.batchID, backoff, len(lane.queue), now)
-		if s.active == "primary" && len(s.cfg.fallback) > 0 && genBefore == s.generation {
-			s.recordPrimaryResult(lane.primary, res.status)
-		}
+		s.observePrimaryResultLocked(ctx, lane.primary, res.status, generation, primary, item)
 		s.kickLaneLocked(ctx, lane, now)
 	default:
 		// 400, 413, and other 4xx (or unexpected non-202) are permanent failures.
@@ -441,9 +442,7 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 		metrics.attempts[attemptKey{"rejected", "4xx"}]++
 		s.popQueueItemLocked(lane, item)
 		s.recordDropLocked(host, "rejected", 1, now, false)
-		if s.active == "primary" && len(s.cfg.fallback) > 0 && genBefore == s.generation {
-			s.recordPrimaryResult(lane.primary, res.status)
-		}
+		s.observePrimaryResultLocked(ctx, lane.primary, res.status, generation, primary, item)
 		s.kickLaneLocked(ctx, lane, now)
 	}
 }
@@ -695,20 +694,6 @@ func (s *fleetSender) probe(ctx context.Context, send func(context.Context, stri
 	}
 }
 
-func (s *fleetSender) recordPrimaryResult(target string, status int) {
-	if status == http.StatusAccepted {
-		s.consecutiveFailures[target] = 0
-		return
-	}
-	s.consecutiveFailures[target]++
-	for _, primary := range s.cfg.targets {
-		if s.consecutiveFailures[primary] < s.cfg.failoverAfter {
-			return
-		}
-	}
-	s.transition("fallback")
-}
-
 // Evaluate probe outcomes in dispatch order, even when requests finish out of order.
 func (s *fleetSender) evaluateProbes() {
 	for len(s.probes) > 0 {
@@ -740,6 +725,7 @@ func (s *fleetSender) transition(next string) {
 	log.Printf("fleet target set changed from %s to %s", s.active, next)
 	s.active = next
 	s.generation++
+	s.failoverChecking = false
 	clear(s.consecutiveFailures)
 	s.probeSuccesses = 0
 	s.probes = nil

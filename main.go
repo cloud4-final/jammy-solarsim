@@ -95,7 +95,7 @@ var modeFlags = map[string]string{
 
 	"plant-ids": "fleet", "plant-capacity-kw": "fleet", "plant-lat": "fleet", "plant-lon": "fleet",
 	"weather-seed": "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
-	"fallback-targets": "fleet", "send-timeout": "fleet", "failover-after": "fleet", "probe-interval": "fleet",
+	"fallback-targets": "fleet", "send-timeout": "fleet", "failover-after": "fleet", "probe-interval": "fleet", "confirm-failover": "fleet",
 	"retry-buffer": "fleet", "retry-max-age": "fleet", "retry-backoff-max": "fleet",
 	"retry-spool-dir": "fleet", "retry-spool-bytes": "fleet",
 	"curtail-ramp-pct-s": "fleet", "curtail-delay": "fleet",
