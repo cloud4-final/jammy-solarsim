@@ -66,8 +66,6 @@ func (s *fleetSender) beginFailoverConfirmationLocked(ctx context.Context, trigg
 func (s *fleetSender) confirmPrimary(ctx context.Context, generation uint64, checks []primaryConfirmation) {
 	defer s.work.Done()
 	started := time.Now()
-	round, cancel := context.WithTimeout(ctx, s.cfg.sendTimeout)
-	defer cancel()
 	type result struct {
 		primary string
 		status  int
@@ -76,12 +74,11 @@ func (s *fleetSender) confirmPrimary(ctx context.Context, generation uint64, che
 	for _, check := range checks {
 		go func(check primaryConfirmation) {
 			status := 0
-			perAddress := max(time.Nanosecond, s.cfg.sendTimeout/time.Duration(len(check.targets)))
 			for _, target := range check.targets {
-				request, stop := context.WithTimeout(round, perAddress)
+				request, stop := context.WithTimeout(ctx, s.cfg.sendTimeout)
 				status = check.send(request, target).status
 				stop()
-				if !primaryOutage(status) || round.Err() != nil {
+				if !primaryOutage(status) || ctx.Err() != nil {
 					break
 				}
 			}

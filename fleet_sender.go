@@ -405,7 +405,7 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 		item.attempts++
 		backoff := s.nextBackoff(item.attempts, res.retryAfter)
 		item.nextAt = now.Add(backoff)
-		if generation != s.generation {
+		if generation != s.generation && s.cfg.confirmFailover && res.retryAfter == 0 {
 			item.nextAt = time.Time{}
 		}
 		if !lane.hadFailure {
