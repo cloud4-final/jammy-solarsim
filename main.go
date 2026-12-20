@@ -97,6 +97,7 @@ var modeFlags = map[string]string{
 	"weather-seed": "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
 	"fallback-targets": "fleet", "send-timeout": "fleet", "failover-after": "fleet", "probe-interval": "fleet",
 	"retry-buffer": "fleet", "retry-max-age": "fleet", "retry-backoff-max": "fleet",
+	"retry-spool-dir": "fleet", "retry-spool-bytes": "fleet",
 	"curtail-ramp-pct-s": "fleet", "curtail-delay": "fleet",
 }
 

@@ -61,6 +61,18 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		return err
 	}
 	f.sender = newFleetSender(cfg, f.now)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	sendWire := func(ctx context.Context, target string, wire []byte) sendResult {
+		return sendFleetBatch(ctx, client, target, cfg.compress, wire)
+	}
+	if cfg.retrySpoolDir != "" {
+		spool, records, err := openFleetSpool(cfg)
+		if err != nil {
+			return fmt.Errorf("open fleet retry spool: %w", err)
+		}
+		defer spool.lock.Close()
+		f.sender.attachSpool(spool, records, sendWire)
+	}
 	listeners, err := listenFleet(cfg.listen)
 	if err != nil {
 		return err
@@ -80,12 +92,12 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	sendCtx, cancelSends := context.WithCancel(context.Background())
 	defer func() {
 		f.sender.shutdown(cfg.sendTimeout, cancelSends)
 		client.CloseIdleConnections()
 	}()
+	f.sender.resumePending(sendCtx)
 	nonce := randHex(4)
 	var seq uint64
 	tick := time.NewTicker(cfg.interval)
@@ -110,11 +122,21 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		if zw != nil {
 			wire = zw.EncodeAll(raw, nil)
 		}
+		if countBytes && f.sender.spool != nil {
+			queued, err := f.sender.stagePending(sendCtx, batch.BatchId, wire, sendWire)
+			if err != nil {
+				return err
+			}
+			if queued {
+				f.sender.recordBytes(len(raw), len(wire))
+			}
+			return nil
+		}
 		if countBytes {
 			f.sender.recordBytes(len(raw), len(wire))
 		}
 		dispatch(sendCtx, batch.BatchId, func(ctx context.Context, target string) sendResult {
-			return sendFleetBatch(ctx, client, target, cfg.compress, wire)
+			return sendWire(ctx, target, wire)
 		})
 		return nil
 	}
@@ -126,6 +148,8 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		case <-ctx.Done():
 			return nil
 		case err := <-serveErr:
+			return err
+		case err := <-f.sender.spoolErrors:
 			return err
 		case <-tick.C:
 			if err := emit(true, f.sender.tick); err != nil {

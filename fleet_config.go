@@ -47,5 +47,8 @@ func parseFleetFlags(cfg *fleetConfig, plantIDsRaw string) error {
 	if cfg.interval <= 0 || cfg.interval > time.Duration(math.MaxInt64/3) || cfg.sendTimeout <= 0 || cfg.failoverAfter < 1 || cfg.probeInterval <= 0 {
 		return fmt.Errorf("fleet requires positive -interval, -send-timeout, -failover-after and -probe-interval")
 	}
+	if cfg.retrySpoolDir != "" && (cfg.retrySpoolBytes <= 0 || cfg.retrySpoolBytes > 1<<40) {
+		return fmt.Errorf("fleet requires -retry-spool-bytes between 1 and 1 TiB")
+	}
 	return nil
 }
