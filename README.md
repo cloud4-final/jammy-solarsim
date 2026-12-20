@@ -68,6 +68,12 @@ Fleet은 primary 대상마다 전송 lane을 두고 같은 배치를 보냅니�
 
 `-send-timeout` 기본값은 `5s`, `-failover-after`는 `3`, `-probe-interval`은 `15s`입니다. 재시도도 연속 실패 횟수에 포함합니다. Probe가 연속 두 번 성공하면 primary로 복귀합니다. `-compress zstd`는 fleet에도 적용됩니다.
 
+fleet에서 `-retry-spool-dir=/path/to/private-dir`를 지정하면 배치와 전송할 대상 목록을 디스크에 기록한 뒤 요청합니다. 같은 경로에서 다시 시작하면 마지막 활성 거점을 유지하고, 아직 완료되지 않은 대상에 기존 ID와 전송 본문 그대로 보냅니다. 디렉터리 권한은 0700이며 부모 디렉터리는 미리 준비합니다. 본문 크기를 포함한 대기 파일 상한은 기본 64 MiB(`-retry-spool-bytes`)입니다. 디스크에는 파일 갱신용 여유 공간도 필요합니다.
+
+- 디스크 모드에서는 대기 건수나 바이트 상한에 닿으면 기존 저장분을 보존하고 새 배치를 받지 않습니다. `jammy_solarsim_retry_spool_blocked_total`에서 제외된 생성 시도를 확인합니다. 디스크 모드의 대기분에는 메모리 큐의 최대 보관 시간과 종료 시 삭제를 적용하지 않습니다.
+- HTTP 202 및 최종 거절은 해당 대상의 대기를 종료합니다. 최종 거절은 배치 ID와 상태 코드를 로그에 기록합니다. 수신 뒤 완료 기록 전에 프로세스가 멈추면 같은 배치가 다시 전송될 수 있어 수신기의 중복 처리가 필요합니다.
+- 기존 대기분이 있으면 송신자·대상 순서·대체 주소·압축 설정을 바꾸기 전에 큐를 처리합니다. 설정이 다른 프로세스와 동시 실행을 거부합니다. 이 설정을 생략한 fleet은 기존 메모리 큐를 사용합니다.
+
 ## 설정과 설치
 
 모든 플래그는 `SOLARSIM_<FLAG_UPPER_SNAKE>` 환경 변수로 설정할 수 있습니다. 예를 들어 `-send-timeout`은 `SOLARSIM_SEND_TIMEOUT`입니다. 명령줄 플래그가 환경 변수보다 우선합니다. fleet 전용 플래그는 해당 모드에서만 사용할 수 있습니다. 허용되지 않는 CLI 플래그나 환경 변수를 지정하면 exit 2로 종료합니다.
@@ -79,7 +85,7 @@ Fleet은 primary 대상마다 전송 lane을 두고 같은 배치를 보냅니�
 | `plant` | `plants` |
 | `plant`, `fleet` | `interval` |
 | `rate`, `plant` | `profile`, `asset-prefix`, `events-per-batch`, `csv`, `duration`, `warmup`, `grace`, `max-in-flight`, `dry-run`, `dry-run-batches`, `batch-attempts-jsonl`, `synth-blob-bytes` (`synth-large` 전용) |
-| `fleet` | `plant-ids`, `plant-capacity-kw`, `plant-lat`, `plant-lon`, `weather-seed`, `sky`, `listen`, `commands`, `state-file`, `fallback-targets`, `send-timeout`, `failover-after`, `probe-interval`, `retry-buffer`, `retry-max-age`, `retry-backoff-max`, `curtail-ramp-pct-s`, `curtail-delay` |
+| `fleet` | `plant-ids`, `plant-capacity-kw`, `plant-lat`, `plant-lon`, `weather-seed`, `sky`, `listen`, `commands`, `state-file`, `fallback-targets`, `send-timeout`, `failover-after`, `probe-interval`, `retry-buffer`, `retry-max-age`, `retry-backoff-max`, `retry-spool-dir`, `retry-spool-bytes`, `curtail-ramp-pct-s`, `curtail-delay` |
 
 Fleet 기본 주기는 `5s`, 기본 listen은 `:8080`입니다. `-plant-ids` 기본값은 `plant-test-01,plant-test-02,plant-test-03`입니다. `-plant-capacity-kw`, `-plant-lat`, `-plant-lon`에는 전체 발전소의 공통값 하나 또는 발전소 ID 순서에 맞춘 쉼표 목록을 지정할 수 있습니다. Fleet은 `solar` 프로필과 기본 producer ID `solarsim`을 사용합니다.
 

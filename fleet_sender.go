@@ -37,6 +37,8 @@ type deliveryConfig struct {
 	retryBuffer     int
 	retryMaxAge     time.Duration
 	retryBackoffMax time.Duration
+	retrySpoolDir   string
+	retrySpoolBytes int64
 }
 
 func registerDeliveryFlags(fs *flag.FlagSet, c *deliveryConfig) {
@@ -46,6 +48,8 @@ func registerDeliveryFlags(fs *flag.FlagSet, c *deliveryConfig) {
 	fs.DurationVar(&c.probeInterval, "probe-interval", 15*time.Second, "primary probe interval while on fallback")
 	fs.IntVar(&c.retryBuffer, "retry-buffer", defaultRetryBufferBatches, "per-lane retry queue capacity in batches (fleet mode)")
 	fs.DurationVar(&c.retryMaxAge, "retry-max-age", defaultRetryMaxAge, "maximum age of queued batches before dropping (fleet mode)")
+	fs.StringVar(&c.retrySpoolDir, "retry-spool-dir", "", "private directory for opt-in durable fleet retry queue")
+	fs.Int64Var(&c.retrySpoolBytes, "retry-spool-bytes", defaultRetrySpoolBytes, "maximum bytes of pending durable retry records")
 	fs.DurationVar(&c.retryBackoffMax, "retry-backoff-max", defaultRetryBackoffMax, "maximum retry backoff duration (fleet mode)")
 }
 
@@ -110,11 +114,12 @@ type targetStats struct {
 }
 
 type queuedBatch struct {
-	batchID   string
-	send      func(context.Context, string) sendResult
-	createdAt time.Time
-	attempts  int
-	nextAt    time.Time
+	spoolSequence uint64
+	batchID       string
+	send          func(context.Context, string) sendResult
+	createdAt     time.Time
+	attempts      int
+	nextAt        time.Time
 }
 
 type deliveryLane struct {
@@ -171,6 +176,11 @@ type fleetSender struct {
 	failLogs            map[logKey]*failLogEntry
 	dropLogs            map[logKey]*dropLogEntry
 	drainNotify         chan struct{}
+	spool               *fleetSpool
+	spoolErrors         chan error
+	spoolFailure        error
+	spoolBlocked        int64
+	lastSpoolWarning    time.Time
 	closed              bool
 }
 
@@ -286,6 +296,9 @@ func (s *fleetSender) tick(ctx context.Context, batchID string, send func(contex
 }
 
 func (s *fleetSender) pruneMaxAgeLocked(lane *deliveryLane, host string, now time.Time) {
+	if s.spool != nil {
+		return
+	}
 	start := 0
 	if lane.inflight {
 		start = 1
@@ -301,7 +314,7 @@ func (s *fleetSender) pruneMaxAgeLocked(lane *deliveryLane, host string, now tim
 }
 
 func (s *fleetSender) kickLaneLocked(ctx context.Context, lane *deliveryLane, now time.Time) {
-	if s.closed || ctx.Err() != nil || lane.inflight {
+	if s.closed || s.spoolFailure != nil || ctx.Err() != nil || lane.inflight {
 		return
 	}
 	target := s.laneTargetLocked(lane)
@@ -386,6 +399,9 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 
 	switch {
 	case res.status == http.StatusAccepted:
+		if !s.completePendingLocked(lane, item) {
+			return
+		}
 		metrics.attempts[attemptKey{"accepted", "202"}]++
 		metrics.delivered++
 		metrics.lastSuccess = now
@@ -416,6 +432,12 @@ func (s *fleetSender) sendLaneAttempt(ctx context.Context, lane *deliveryLane, i
 		s.kickLaneLocked(ctx, lane, now)
 	default:
 		// 400, 413, and other 4xx (or unexpected non-202) are permanent failures.
+		if !s.completePendingLocked(lane, item) {
+			return
+		}
+		if s.spool != nil {
+			log.Printf("solarsim spool rejected target=%s batch=%s status=%d", host, item.batchID, res.status)
+		}
 		metrics.attempts[attemptKey{"rejected", "4xx"}]++
 		s.popQueueItemLocked(lane, item)
 		s.recordDropLocked(host, "rejected", 1, now, false)
@@ -528,7 +550,7 @@ func (s *fleetSender) notifyDrainLocked() {
 func (s *fleetSender) shutdown(drainTimeout time.Duration, cancelSends context.CancelFunc) {
 	s.mu.Lock()
 	var waitCh chan struct{}
-	if !s.allDrainedLocked() && drainTimeout > 0 {
+	if s.spoolFailure == nil && !s.allDrainedLocked() && drainTimeout > 0 {
 		waitCh = make(chan struct{})
 		s.drainNotify = waitCh
 	}
@@ -556,7 +578,7 @@ func (s *fleetSender) shutdown(drainTimeout time.Duration, cancelSends context.C
 	s.mu.Lock()
 	now := s.now()
 	for _, lane := range s.lanes {
-		if len(lane.queue) > 0 {
+		if len(lane.queue) > 0 && s.spool == nil {
 			host := s.hosts[s.laneTargetLocked(lane)]
 			s.recordDropLocked(host, "shutdown", len(lane.queue), now, true)
 			lane.queue = nil
@@ -709,6 +731,12 @@ func (s *fleetSender) evaluateProbes() {
 }
 
 func (s *fleetSender) transition(next string) {
+	if s.spool != nil {
+		if err := s.spool.saveActive(next); err != nil {
+			s.failSpoolLocked(err)
+			return
+		}
+	}
 	log.Printf("fleet target set changed from %s to %s", s.active, next)
 	s.active = next
 	s.generation++
@@ -738,6 +766,13 @@ func (s *fleetSender) writeMetrics(b *strings.Builder) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+
+	if s.spool != nil {
+		b.WriteString("# TYPE jammy_solarsim_retry_spool_bytes gauge\n")
+		fmt.Fprintf(b, "jammy_solarsim_retry_spool_bytes %d\n", s.spool.used)
+		b.WriteString("# TYPE jammy_solarsim_retry_spool_blocked_total counter\n")
+		fmt.Fprintf(b, "jammy_solarsim_retry_spool_blocked_total %d\n", s.spoolBlocked)
+	}
 
 	b.WriteString("# TYPE jammy_solarsim_batches_generated_total counter\n")
 	fmt.Fprintf(b, "jammy_solarsim_batches_generated_total %d\n", s.batchesGenerated)

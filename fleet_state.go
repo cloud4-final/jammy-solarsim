@@ -344,7 +344,11 @@ func (f *fleet) confirmPendingState() (storedResult, error) {
 }
 
 func writeCommandState(path string, state commandState) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".solarsim-state-*")
+	return writeFleetSnapshot(path, ".solarsim-state-*", state)
+}
+
+func writeFleetSnapshot(path, tempPattern string, state any) error {
+	file, err := os.CreateTemp(filepath.Dir(path), tempPattern)
 	if err != nil {
 		return err
 	}
