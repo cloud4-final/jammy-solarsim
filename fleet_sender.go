@@ -183,6 +183,7 @@ type fleetSender struct {
 	spoolErrors         chan error
 	spoolFailure        error
 	spoolBlocked        int64
+	spooledWire         []byte
 	lastSpoolWarning    time.Time
 	closed              bool
 }
