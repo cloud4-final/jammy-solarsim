@@ -108,7 +108,8 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		defer probeTicker.Stop()
 		probes = probeTicker.C
 	}
-	emit := func(countBytes bool, dispatch func(context.Context, string, func(context.Context, string) sendResult)) error {
+	var probeWire []byte
+	emit := func() error {
 		seq++
 		batch, err := buildFleetBatch(f, src, cfg, nonce, seq, f.now())
 		if err != nil {
@@ -122,7 +123,7 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		if zw != nil {
 			wire = zw.EncodeAll(raw, nil)
 		}
-		if countBytes && f.sender.spool != nil {
+		if f.sender.spool != nil {
 			queued, err := f.sender.stagePending(sendCtx, batch.BatchId, wire, sendWire)
 			if err != nil {
 				return err
@@ -132,15 +133,14 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 			}
 			return nil
 		}
-		if countBytes {
-			f.sender.recordBytes(len(raw), len(wire))
-		}
-		dispatch(sendCtx, batch.BatchId, func(ctx context.Context, target string) sendResult {
+		f.sender.recordBytes(len(raw), len(wire))
+		probeWire = wire
+		f.sender.tick(sendCtx, batch.BatchId, func(ctx context.Context, target string) sendResult {
 			return sendWire(ctx, target, wire)
 		})
 		return nil
 	}
-	if err := emit(true, f.sender.tick); err != nil {
+	if err := emit(); err != nil {
 		return err
 	}
 	for {
@@ -152,16 +152,22 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		case err := <-f.sender.spoolErrors:
 			return err
 		case <-tick.C:
-			if err := emit(true, f.sender.tick); err != nil {
+			if err := emit(); err != nil {
 				return err
 			}
 		case <-probes:
 			if f.sender.activeSet() == "fallback" {
-				if err := emit(false, func(ctx context.Context, _ string, send func(context.Context, string) sendResult) {
-					f.sender.probe(ctx, send)
-				}); err != nil {
-					return err
+				// Reuse an issued batch so a probe never creates a metering ID.
+				wire := probeWire
+				if f.sender.spool != nil {
+					wire = f.sender.latestSpooledWire()
 				}
+				if len(wire) == 0 {
+					continue
+				}
+				f.sender.probe(sendCtx, func(ctx context.Context, target string) sendResult {
+					return sendWire(ctx, target, wire)
+				})
 			}
 		}
 	}

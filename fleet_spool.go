@@ -274,6 +274,7 @@ func (s *fleetSender) attachSpool(spool *fleetSpool, records []*spoolBatch, send
 }
 
 func (s *fleetSender) enqueueSpoolRecord(record *spoolBatch, sendWire func(context.Context, string, []byte) sendResult) {
+	s.spooledWire = record.Wire
 	for _, pending := range record.Pending {
 		lane := s.lanes[pending]
 		lane.queue = append(lane.queue, &queuedBatch{
@@ -347,4 +348,11 @@ func (s *fleetSender) completePendingLocked(lane *deliveryLane, item *queuedBatc
 		return false
 	}
 	return true
+}
+
+// latestSpooledWire is the newest batch that entered the durable queue.
+func (s *fleetSender) latestSpooledWire() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.spooledWire
 }
