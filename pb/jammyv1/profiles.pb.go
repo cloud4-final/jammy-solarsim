@@ -149,6 +149,142 @@ func (x *SolarReading) GetStatus() Status {
 	return Status_STATUS_UNSPECIFIED
 }
 
+type EssReading struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AssetId       string                 `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`               // Must equal the event routing_key.
+	PowerKw       float64                `protobuf:"fixed64,2,opt,name=power_kw,json=powerKw,proto3" json:"power_kw,omitempty"`             // [-100000, 100000]. Primary value. Discharge is positive, charge is negative.
+	SocPct        float64                `protobuf:"fixed64,3,opt,name=soc_pct,json=socPct,proto3" json:"soc_pct,omitempty"`                // [0, 100]. State of charge.
+	CapacityKwh   float64                `protobuf:"fixed64,4,opt,name=capacity_kwh,json=capacityKwh,proto3" json:"capacity_kwh,omitempty"` // Greater than 0.
+	Status        Status                 `protobuf:"varint,5,opt,name=status,proto3,enum=jammy.v1.Status" json:"status,omitempty"`          // Must be OK, DEGRADED, or OFFLINE.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EssReading) Reset() {
+	*x = EssReading{}
+	mi := &file_jammy_v1_profiles_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EssReading) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EssReading) ProtoMessage() {}
+
+func (x *EssReading) ProtoReflect() protoreflect.Message {
+	mi := &file_jammy_v1_profiles_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EssReading.ProtoReflect.Descriptor instead.
+func (*EssReading) Descriptor() ([]byte, []int) {
+	return file_jammy_v1_profiles_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *EssReading) GetAssetId() string {
+	if x != nil {
+		return x.AssetId
+	}
+	return ""
+}
+
+func (x *EssReading) GetPowerKw() float64 {
+	if x != nil {
+		return x.PowerKw
+	}
+	return 0
+}
+
+func (x *EssReading) GetSocPct() float64 {
+	if x != nil {
+		return x.SocPct
+	}
+	return 0
+}
+
+func (x *EssReading) GetCapacityKwh() float64 {
+	if x != nil {
+		return x.CapacityKwh
+	}
+	return 0
+}
+
+func (x *EssReading) GetStatus() Status {
+	if x != nil {
+		return x.Status
+	}
+	return Status_STATUS_UNSPECIFIED
+}
+
+type DatacenterReading struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AssetId       string                 `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`      // Must equal the event routing_key.
+	PowerKw       float64                `protobuf:"fixed64,2,opt,name=power_kw,json=powerKw,proto3" json:"power_kw,omitempty"`    // [0, 100000]. Primary value. Consumption is positive.
+	Status        Status                 `protobuf:"varint,3,opt,name=status,proto3,enum=jammy.v1.Status" json:"status,omitempty"` // Must be OK, DEGRADED, or OFFLINE.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DatacenterReading) Reset() {
+	*x = DatacenterReading{}
+	mi := &file_jammy_v1_profiles_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DatacenterReading) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DatacenterReading) ProtoMessage() {}
+
+func (x *DatacenterReading) ProtoReflect() protoreflect.Message {
+	mi := &file_jammy_v1_profiles_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DatacenterReading.ProtoReflect.Descriptor instead.
+func (*DatacenterReading) Descriptor() ([]byte, []int) {
+	return file_jammy_v1_profiles_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *DatacenterReading) GetAssetId() string {
+	if x != nil {
+		return x.AssetId
+	}
+	return ""
+}
+
+func (x *DatacenterReading) GetPowerKw() float64 {
+	if x != nil {
+		return x.PowerKw
+	}
+	return 0
+}
+
+func (x *DatacenterReading) GetStatus() Status {
+	if x != nil {
+		return x.Status
+	}
+	return Status_STATUS_UNSPECIFIED
+}
+
 type SynthSmall struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Value         float64                `protobuf:"fixed64,1,opt,name=value,proto3" json:"value,omitempty"` // Finite primary value.
@@ -159,7 +295,7 @@ type SynthSmall struct {
 
 func (x *SynthSmall) Reset() {
 	*x = SynthSmall{}
-	mi := &file_jammy_v1_profiles_proto_msgTypes[1]
+	mi := &file_jammy_v1_profiles_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -171,7 +307,7 @@ func (x *SynthSmall) String() string {
 func (*SynthSmall) ProtoMessage() {}
 
 func (x *SynthSmall) ProtoReflect() protoreflect.Message {
-	mi := &file_jammy_v1_profiles_proto_msgTypes[1]
+	mi := &file_jammy_v1_profiles_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -184,7 +320,7 @@ func (x *SynthSmall) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SynthSmall.ProtoReflect.Descriptor instead.
 func (*SynthSmall) Descriptor() ([]byte, []int) {
-	return file_jammy_v1_profiles_proto_rawDescGZIP(), []int{1}
+	return file_jammy_v1_profiles_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *SynthSmall) GetValue() float64 {
@@ -211,7 +347,7 @@ type SynthLarge struct {
 
 func (x *SynthLarge) Reset() {
 	*x = SynthLarge{}
-	mi := &file_jammy_v1_profiles_proto_msgTypes[2]
+	mi := &file_jammy_v1_profiles_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -223,7 +359,7 @@ func (x *SynthLarge) String() string {
 func (*SynthLarge) ProtoMessage() {}
 
 func (x *SynthLarge) ProtoReflect() protoreflect.Message {
-	mi := &file_jammy_v1_profiles_proto_msgTypes[2]
+	mi := &file_jammy_v1_profiles_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -236,7 +372,7 @@ func (x *SynthLarge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SynthLarge.ProtoReflect.Descriptor instead.
 func (*SynthLarge) Descriptor() ([]byte, []int) {
-	return file_jammy_v1_profiles_proto_rawDescGZIP(), []int{2}
+	return file_jammy_v1_profiles_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *SynthLarge) GetValue() float64 {
@@ -263,7 +399,18 @@ const file_jammy_v1_profiles_proto_rawDesc = "" +
 	"\bpower_kw\x18\x02 \x01(\x01R\apowerKw\x12%\n" +
 	"\x0eirradiance_wm2\x18\x03 \x01(\x01R\rirradianceWm2\x12#\n" +
 	"\rtemperature_c\x18\x04 \x01(\x01R\ftemperatureC\x12(\n" +
-	"\x06status\x18\x05 \x01(\x0e2\x10.jammy.v1.StatusR\x06status\"4\n" +
+	"\x06status\x18\x05 \x01(\x0e2\x10.jammy.v1.StatusR\x06status\"\xa8\x01\n" +
+	"\n" +
+	"EssReading\x12\x19\n" +
+	"\basset_id\x18\x01 \x01(\tR\aassetId\x12\x19\n" +
+	"\bpower_kw\x18\x02 \x01(\x01R\apowerKw\x12\x17\n" +
+	"\asoc_pct\x18\x03 \x01(\x01R\x06socPct\x12!\n" +
+	"\fcapacity_kwh\x18\x04 \x01(\x01R\vcapacityKwh\x12(\n" +
+	"\x06status\x18\x05 \x01(\x0e2\x10.jammy.v1.StatusR\x06status\"s\n" +
+	"\x11DatacenterReading\x12\x19\n" +
+	"\basset_id\x18\x01 \x01(\tR\aassetId\x12\x19\n" +
+	"\bpower_kw\x18\x02 \x01(\x01R\apowerKw\x12(\n" +
+	"\x06status\x18\x03 \x01(\x0e2\x10.jammy.v1.StatusR\x06status\"4\n" +
 	"\n" +
 	"SynthSmall\x12\x14\n" +
 	"\x05value\x18\x01 \x01(\x01R\x05value\x12\x10\n" +
@@ -276,7 +423,7 @@ const file_jammy_v1_profiles_proto_rawDesc = "" +
 	"\x12STATUS_UNSPECIFIED\x10\x00\x12\r\n" +
 	"\tSTATUS_OK\x10\x01\x12\x13\n" +
 	"\x0fSTATUS_DEGRADED\x10\x02\x12\x12\n" +
-	"\x0eSTATUS_OFFLINE\x10\x03B6Z4github.com/cloud4-final/jammy-5th/libs/go/pb/jammyv1b\x06proto3"
+	"\x0eSTATUS_OFFLINE\x10\x03B3Z1github.com/cloud4-final/jammy-solarsim/pb/jammyv1b\x06proto3"
 
 var (
 	file_jammy_v1_profiles_proto_rawDescOnce sync.Once
@@ -291,20 +438,24 @@ func file_jammy_v1_profiles_proto_rawDescGZIP() []byte {
 }
 
 var file_jammy_v1_profiles_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_jammy_v1_profiles_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_jammy_v1_profiles_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_jammy_v1_profiles_proto_goTypes = []any{
-	(Status)(0),          // 0: jammy.v1.Status
-	(*SolarReading)(nil), // 1: jammy.v1.SolarReading
-	(*SynthSmall)(nil),   // 2: jammy.v1.SynthSmall
-	(*SynthLarge)(nil),   // 3: jammy.v1.SynthLarge
+	(Status)(0),               // 0: jammy.v1.Status
+	(*SolarReading)(nil),      // 1: jammy.v1.SolarReading
+	(*EssReading)(nil),        // 2: jammy.v1.EssReading
+	(*DatacenterReading)(nil), // 3: jammy.v1.DatacenterReading
+	(*SynthSmall)(nil),        // 4: jammy.v1.SynthSmall
+	(*SynthLarge)(nil),        // 5: jammy.v1.SynthLarge
 }
 var file_jammy_v1_profiles_proto_depIdxs = []int32{
 	0, // 0: jammy.v1.SolarReading.status:type_name -> jammy.v1.Status
-	1, // [1:1] is the sub-list for method output_type
-	1, // [1:1] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	0, // 1: jammy.v1.EssReading.status:type_name -> jammy.v1.Status
+	0, // 2: jammy.v1.DatacenterReading.status:type_name -> jammy.v1.Status
+	3, // [3:3] is the sub-list for method output_type
+	3, // [3:3] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_jammy_v1_profiles_proto_init() }
@@ -318,7 +469,7 @@ func file_jammy_v1_profiles_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_jammy_v1_profiles_proto_rawDesc), len(file_jammy_v1_profiles_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   3,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -78,6 +78,8 @@ fleet에서 `-retry-spool-dir=/path/to/private-dir`를 지정하면 배치와 �
 
 모든 플래그는 `SOLARSIM_<FLAG_UPPER_SNAKE>` 환경 변수로 설정할 수 있습니다. 예를 들어 `-send-timeout`은 `SOLARSIM_SEND_TIMEOUT`입니다. 명령줄 플래그가 환경 변수보다 우선합니다. fleet 전용 플래그는 해당 모드에서만 사용할 수 있습니다. 허용되지 않는 CLI 플래그나 환경 변수를 지정하면 exit 2로 종료합니다.
 
+Fleet의 `-resources-file`은 태양광과 같은 배치에 ESS·데이터센터 시험 계량을 넣습니다. Schema v1은 `step_minutes`와 하루를 빠짐없이 채운 `power_kw` 배열을 사용합니다. ESS 항목에는 `capacity_kwh`와 같은 길이의 `soc_pct` 배열이 필요합니다. 값은 한국 시각 기준으로 재생됩니다. 파일을 생략하면 기존 태양광 배치를 전송합니다. 운영에서는 A·B 수신·저장·재주입의 새 프로필 호환을 확인한 뒤 설정합니다.
+
 | 적용 범위 | 플래그 |
 | --- | --- |
 | 모든 모드 | `mode`, `targets`, `compress`, `producer-id`, `version` |
