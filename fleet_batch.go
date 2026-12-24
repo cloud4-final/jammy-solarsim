@@ -57,7 +57,9 @@ func buildFleetBatch(f *fleet, src telemetry, cfg fleetConfig, nonce string, seq
 		if err != nil {
 			return nil, err
 		}
-		eb.Events = append(eb.Events, event)
+		if event != nil {
+			eb.Events = append(eb.Events, event)
+		}
 	}
 	return eb, nil
 }
