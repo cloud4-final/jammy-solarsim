@@ -11,7 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func resourceFile(t *testing.T, edit func(storage, hall map[string]any)) string {
+func resourceFile(t *testing.T, version int, edit func(storage, hall map[string]any)) string {
 	t.Helper()
 	power, charge, load := make([]float64, 288), make([]float64, 288), make([]float64, 288)
 	for i := range power {
@@ -22,7 +22,7 @@ func resourceFile(t *testing.T, edit func(storage, hall map[string]any)) string 
 	if edit != nil {
 		edit(storage, hall)
 	}
-	raw, err := json.Marshal(map[string]any{"schema_version": 1, "step_minutes": 5, "resources": []any{storage, hall}})
+	raw, err := json.Marshal(map[string]any{"schema_version": version, "step_minutes": 5, "resources": []any{storage, hall}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestFleetBatchAppendsResourcesAfterSolar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.resources, err = loadResources(resourceFile(t, nil), ids)
+	cfg.resources, err = loadResources(resourceFile(t, 1, nil), ids)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +79,28 @@ func TestFleetBatchAppendsResourcesAfterSolar(t *testing.T) {
 			t.Fatalf("event: %v", event)
 		}
 	}
+
+	cfg.resources, err = loadResources(resourceFile(t, 2, func(storage, _ map[string]any) {
+		for _, key := range []string{"power_kw", "soc_pct"} {
+			values := storage[key].([]float64)
+			withGap := make([]any, len(values))
+			for i, value := range values {
+				withGap[i] = value
+			}
+			withGap[144] = nil
+			storage[key] = withGap
+		}
+	}), ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipped, err := buildFleetBatch(f, src, cfg, "n", 1, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skipped.Events) != 3 || !proto.Equal(mixed.Events[3], skipped.Events[2]) {
+		t.Fatalf("expected the gap to omit only the ESS event: %v", skipped.Events)
+	}
 }
 
 func TestLoadResourcesRejectsInvalidFiles(t *testing.T) {
@@ -92,12 +114,27 @@ func TestLoadResourcesRejectsInvalidFiles(t *testing.T) {
 		"missing soc":   func(storage, _ map[string]any) { delete(storage, "soc_pct") },
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := loadResources(resourceFile(t, edit), []string{"plant-test-01"}); err == nil {
+			if _, err := loadResources(resourceFile(t, 1, edit), []string{"plant-test-01"}); err == nil {
 				t.Fatal("accepted")
 			}
 		})
 	}
 	if resources, err := loadResources("", nil); err != nil || resources != nil {
 		t.Fatal(resources, err)
+	}
+}
+
+func TestResourcesRejectUnpairedV2Readings(t *testing.T) {
+	path := resourceFile(t, 2, func(storage, _ map[string]any) {
+		power := storage["power_kw"].([]float64)
+		withGap := make([]any, len(power))
+		for i, value := range power {
+			withGap[i] = value
+		}
+		withGap[0] = nil
+		storage["power_kw"] = withGap
+	})
+	if _, err := loadResources(path, nil); err == nil {
+		t.Fatal("accepted a power gap without a matching SoC gap")
 	}
 }
