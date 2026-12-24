@@ -93,7 +93,7 @@ var modeFlags = map[string]string{
 	"dry-run-batches": "rate plant", "synth-blob-bytes": "rate plant",
 	"batch-attempts-jsonl": "rate plant",
 
-	"plant-ids": "fleet", "plant-capacity-kw": "fleet", "plant-lat": "fleet", "plant-lon": "fleet",
+	"resources-file": "fleet", "plant-ids": "fleet", "plant-capacity-kw": "fleet", "plant-lat": "fleet", "plant-lon": "fleet",
 	"weather-seed": "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
 	"fallback-targets": "fleet", "send-timeout": "fleet", "failover-after": "fleet", "probe-interval": "fleet", "confirm-failover": "fleet",
 	"retry-buffer": "fleet", "retry-max-age": "fleet", "retry-backoff-max": "fleet",
@@ -244,9 +244,10 @@ func main() {
 	flag.BoolVar(&cfg.dryRun, "dry-run", false, "generate batches locally and print zstd compression stats without HTTP")
 	flag.IntVar(&cfg.dryRunBatches, "dry-run-batches", 50, "number of batches for -dry-run")
 	flag.StringVar(&cfg.batchAttemptsJSONL, "batch-attempts-jsonl", "", "append live bulk HTTP attempts to a JSONL file")
-	var plantIDsRaw string
+	var plantIDsRaw, resourcesFile string
 	var fleetCfg fleetConfig
 	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")
+	flag.StringVar(&resourcesFile, "resources-file", "", "JSON day profile of storage and datacenter assets added after solar in each batch (fleet mode)")
 	flag.StringVar(&fleetCfg.listen, "listen", defaultListenAddr, "comma-separated command/metrics listen addresses (fleet mode)")
 	registerModelFlags(flag.CommandLine, &fleetCfg.modelConfig)
 	registerDeliveryFlags(flag.CommandLine, &fleetCfg.deliveryConfig)
@@ -301,6 +302,13 @@ func main() {
 		}
 		if err := parseFleetFlags(&fleetCfg, plantIDsRaw); err != nil {
 			usageError(err)
+		}
+		// Solar metering must keep running when the optional resource file is unusable.
+		fleetCfg.resources, err = loadResources(resourcesFile, fleetCfg.ids)
+		if err != nil {
+			log.Printf("fleet resources disabled: %v", err)
+		} else if resourcesFile != "" {
+			log.Printf("fleet resources enabled: %d", len(fleetCfg.resources))
 		}
 		err = runFleet(context.Background(), fleetCfg)
 		if errors.Is(err, errModelConfig) {

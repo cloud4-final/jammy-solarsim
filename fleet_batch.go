@@ -34,7 +34,7 @@ func (readings csvTelemetry) Reading(i int, id string, seq uint64, _ time.Time) 
 func buildFleetBatch(f *fleet, src telemetry, cfg fleetConfig, nonce string, seq uint64, t time.Time) (*pb.EventBatch, error) {
 	batchID := fmt.Sprintf("%s-%s-fleet-%06d", cfg.producerID, nonce, seq)
 	nowMs := t.UTC().UnixMilli()
-	eb := &pb.EventBatch{BatchId: batchID, ProducerId: cfg.producerID, Events: make([]*pb.Event, 0, len(cfg.ids))}
+	eb := &pb.EventBatch{BatchId: batchID, ProducerId: cfg.producerID, Events: make([]*pb.Event, 0, len(cfg.ids)+len(cfg.resources))}
 	for i, id := range cfg.ids {
 		row, err := src.Reading(i, id, seq, t)
 		if err != nil {
@@ -51,6 +51,13 @@ func buildFleetBatch(f *fleet, src telemetry, cfg fleetConfig, nonce string, seq
 			EventId: fmt.Sprintf("%s-%05d", batchID, i+1), RoutingKey: id, Profile: "solar",
 			SchemaVersion: 1, EventTimeUnixMs: nowMs, Payload: payload,
 		})
+	}
+	for i, r := range cfg.resources {
+		event, err := r.event(batchID, len(cfg.ids)+i+1, t)
+		if err != nil {
+			return nil, err
+		}
+		eb.Events = append(eb.Events, event)
 	}
 	return eb, nil
 }
