@@ -42,7 +42,7 @@ func TestCLIRejectsModeFlags(t *testing.T) {
 		{"plant", "plants"},
 		{"plant fleet", "interval"},
 		{"rate plant", "profile asset-prefix events-per-batch csv duration warmup grace max-in-flight dry-run dry-run-batches synth-blob-bytes batch-attempts-jsonl"},
-		{"fleet", "resources-file plant-ids plant-capacity-kw plant-lat plant-lon weather-seed sky listen commands state-file fallback-targets send-timeout failover-after probe-interval retry-buffer retry-max-age retry-backoff-max curtail-ramp-pct-s curtail-delay"},
+		{"fleet", "resources-file resources-only plant-ids plant-capacity-kw plant-lat plant-lon weather-seed sky listen commands state-file fallback-targets send-timeout failover-after probe-interval retry-buffer retry-max-age retry-backoff-max curtail-ramp-pct-s curtail-delay"},
 	}
 	for _, mode := range []string{"rate", "plant", "fleet"} {
 		for _, group := range groups {
@@ -63,6 +63,57 @@ func TestCLIRejectsModeFlags(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestResourceFleetRejectsFallbackAndCommandOptions(t *testing.T) {
+	base := []string{"-mode=fleet", "-targets=http://127.0.0.1:19990", "-resources-only",
+		"-producer-id=resources-a", "-resources-file=profile.json"}
+	assertCLIExit2(t, "does not permit fallback", append(base, "-fallback-targets=http://127.0.0.1:19991")...)
+	assertCLIExit2(t, "no solar or command options", append(base, "-listen=127.0.0.1:19992")...)
+}
+
+func TestResourceFleetSendsOnlyResourceMetering(t *testing.T) {
+	batches := make(chan *pb.EventBatch, 1)
+	ingest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		batch := new(pb.EventBatch)
+		if err != nil || proto.Unmarshal(raw, batch) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		batches <- batch
+	}))
+	defer ingest.Close()
+
+	power, soc := 12.0, 40.0
+	cfg := fleetConfig{
+		targets: []string{ingest.URL}, interval: time.Hour, producerID: "resources-a", resourcesOnly: true,
+		deliveryConfig: deliveryConfig{sendTimeout: time.Second},
+		resources: []resource{
+			{ID: "ess", Type: "ess", CapacityKWh: 100, PowerKW: []*float64{&power}, SoCPct: []*float64{&soc}},
+			{ID: "dc", Type: "datacenter", PowerKW: []*float64{&power}},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- runFleet(ctx, cfg) }()
+	select {
+	case batch := <-batches:
+		if batch.ProducerId != cfg.producerID || len(batch.Events) != 2 ||
+			batch.Events[0].Profile != "ess" || batch.Events[1].Profile != "datacenter" {
+			t.Fatalf("unexpected metering batch: %v", batch)
+		}
+	case err := <-finished:
+		t.Fatalf("fleet exited before emitting: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("fleet did not emit")
+	}
+	cancel()
+	if err := <-finished; err != nil {
+		t.Fatal(err)
 	}
 }
 

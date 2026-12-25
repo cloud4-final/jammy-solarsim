@@ -94,7 +94,8 @@ var modeFlags = map[string]string{
 	"batch-attempts-jsonl": "rate plant",
 
 	"resources-file": "fleet", "plant-ids": "fleet", "plant-capacity-kw": "fleet", "plant-lat": "fleet", "plant-lon": "fleet",
-	"weather-seed": "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
+	"resources-only": "fleet",
+	"weather-seed":   "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
 	"fallback-targets": "fleet", "send-timeout": "fleet", "failover-after": "fleet", "probe-interval": "fleet", "confirm-failover": "fleet",
 	"retry-buffer": "fleet", "retry-max-age": "fleet", "retry-backoff-max": "fleet",
 	"retry-spool-dir": "fleet", "retry-spool-bytes": "fleet",
@@ -248,6 +249,7 @@ func main() {
 	var fleetCfg fleetConfig
 	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")
 	flag.StringVar(&resourcesFile, "resources-file", "", "JSON day profile of storage and datacenter assets added after solar in each batch (fleet mode)")
+	flag.BoolVar(&fleetCfg.resourcesOnly, "resources-only", false, "send only storage and datacenter metering without fleet fallback or command listeners")
 	flag.StringVar(&fleetCfg.listen, "listen", defaultListenAddr, "comma-separated command/metrics listen addresses (fleet mode)")
 	registerModelFlags(flag.CommandLine, &fleetCfg.modelConfig)
 	registerDeliveryFlags(flag.CommandLine, &fleetCfg.deliveryConfig)
@@ -300,11 +302,19 @@ func main() {
 		if !set["producer-id"] {
 			fleetCfg.producerID = "solarsim"
 		}
+		if fleetCfg.resourcesOnly && (resourcesFile == "" || !set["producer-id"] ||
+			fleetCfg.producerID == "solarsim" || set["plant-ids"] || set["listen"] ||
+			set["state-file"] || set["commands"]) {
+			usageError(fmt.Errorf("resource-only fleet requires a resource file and distinct producer ID, with no solar or command options"))
+		}
 		if err := parseFleetFlags(&fleetCfg, plantIDsRaw); err != nil {
 			usageError(err)
 		}
 		// Solar metering must keep running when the optional resource file is unusable.
 		fleetCfg.resources, err = loadResources(resourcesFile, fleetCfg.ids)
+		if fleetCfg.resourcesOnly && (err != nil || len(fleetCfg.resources) == 0) {
+			usageError(fmt.Errorf("resource-only fleet requires a valid, nonempty resource profile: %v", err))
+		}
 		if err != nil {
 			log.Printf("fleet resources disabled: %v", err)
 		} else if resourcesFile != "" {

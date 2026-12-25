@@ -8,14 +8,15 @@ import (
 )
 
 type fleetConfig struct {
-	ids        []string
-	targets    []string
-	alternates [][]string
-	listen     string
-	interval   time.Duration
-	compress   string
-	producerID string
-	resources  []resource
+	ids           []string
+	targets       []string
+	alternates    [][]string
+	listen        string
+	interval      time.Duration
+	compress      string
+	producerID    string
+	resources     []resource
+	resourcesOnly bool
 	modelConfig
 	deliveryConfig
 	commandConfig
@@ -37,13 +38,18 @@ func parseIDs(raw string) ([]string, error) {
 
 func parseFleetFlags(cfg *fleetConfig, plantIDsRaw string) error {
 	var err error
-	cfg.ids, err = parseIDs(plantIDsRaw)
-	if err != nil {
-		return err
+	if !cfg.resourcesOnly {
+		cfg.ids, err = parseIDs(plantIDsRaw)
+		if err != nil {
+			return err
+		}
 	}
 	cfg.fallback, err = parseTargets(cfg.fallbackCSV)
 	if err != nil {
 		return err
+	}
+	if cfg.resourcesOnly && len(cfg.fallback) != 0 {
+		return fmt.Errorf("resource-only fleet does not permit fallback targets")
 	}
 	if cfg.interval <= 0 || cfg.interval > time.Duration(math.MaxInt64/3) || cfg.sendTimeout <= 0 || cfg.failoverAfter < 1 || cfg.probeInterval <= 0 {
 		return fmt.Errorf("fleet requires positive -interval, -send-timeout, -failover-after and -probe-interval")
