@@ -38,9 +38,13 @@ func listenFleet(raw string) ([]net.Listener, error) {
 }
 
 func runFleet(ctx context.Context, cfg fleetConfig) error {
-	src, err := newFleetTelemetry(cfg)
-	if err != nil {
-		return err
+	var src solarTelemetry
+	var err error
+	if !cfg.resourcesOnly {
+		src, err = newFleetTelemetry(cfg)
+		if err != nil {
+			return err
+		}
 	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -56,9 +60,11 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		defer zw.Close()
 	}
 	f := newFleet(cfg.ids, time.Now)
-	f.configure(cfg.commandConfig, src.plants)
-	if err := f.loadState(cfg.stateFile); err != nil {
-		return err
+	if !cfg.resourcesOnly {
+		f.configure(cfg.commandConfig, src.plants)
+		if err := f.loadState(cfg.stateFile); err != nil {
+			return err
+		}
 	}
 	f.sender = newFleetSender(cfg, f.now)
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -73,25 +79,28 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		defer spool.lock.Close()
 		f.sender.attachSpool(spool, records, sendWire)
 	}
-	listeners, err := listenFleet(cfg.listen)
-	if err != nil {
-		return err
-	}
-	srv := &http.Server{Handler: newFleetMux(f, cfg.commands), ReadHeaderTimeout: 5 * time.Second}
-	serveErr := make(chan error, len(listeners))
-	for _, ln := range listeners {
-		go func() { serveErr <- srv.Serve(ln) }()
-	}
-	defer func() {
-		for _, ln := range listeners {
-			_ = ln.Close()
+	var serveErr chan error
+	if !cfg.resourcesOnly {
+		listeners, err := listenFleet(cfg.listen)
+		if err != nil {
+			return err
 		}
-	}()
-	defer func() {
-		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(sctx)
-	}()
+		srv := &http.Server{Handler: newFleetMux(f, cfg.commands), ReadHeaderTimeout: 5 * time.Second}
+		serveErr = make(chan error, len(listeners))
+		for _, ln := range listeners {
+			go func() { serveErr <- srv.Serve(ln) }()
+		}
+		defer func() {
+			for _, ln := range listeners {
+				_ = ln.Close()
+			}
+		}()
+		defer func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(sctx)
+		}()
+	}
 	sendCtx, cancelSends := context.WithCancel(context.Background())
 	defer func() {
 		f.sender.shutdown(cfg.sendTimeout, cancelSends)
@@ -114,6 +123,9 @@ func runFleet(ctx context.Context, cfg fleetConfig) error {
 		batch, err := buildFleetBatch(f, src, cfg, nonce, seq, f.now())
 		if err != nil {
 			return err
+		}
+		if len(batch.Events) == 0 {
+			return nil
 		}
 		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(batch)
 		if err != nil {

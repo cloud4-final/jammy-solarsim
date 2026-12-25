@@ -1,0 +1,24 @@
+[Unit]
+Description=JAMMY Site A ESS and datacenter metering
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=daji
+WorkingDirectory=/home/daji/jammy-resource-sender
+ExecStart=/home/daji/jammy-resource-sender/current/solarsim -mode=fleet -resources-only -resources-file=/home/daji/jammy-resource-sender/current/resources-gap-aware.json -producer-id=jammy-resources-a -interval=15s -compress=zstd -targets=http://10.100.7.10:31801|http://10.100.7.20:31801,http://10.100.7.20:31802|http://10.100.7.10:31802 -retry-spool-dir=/home/daji/jammy-resource-sender/spool -retry-max-age=24h
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/daji/jammy-resource-sender/spool
+IPAddressDeny=any
+IPAddressAllow=10.100.7.10 10.100.7.20
+RestrictAddressFamilies=AF_UNIX AF_INET
+UMask=0077
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
