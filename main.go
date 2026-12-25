@@ -94,8 +94,8 @@ var modeFlags = map[string]string{
 	"batch-attempts-jsonl": "rate plant",
 
 	"resources-file": "fleet", "plant-ids": "fleet", "plant-capacity-kw": "fleet", "plant-lat": "fleet", "plant-lon": "fleet",
-	"resources-only": "fleet",
-	"weather-seed":   "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
+	"resources-only": "fleet", "resources-failover": "fleet",
+	"weather-seed": "fleet", "sky": "fleet", "listen": "fleet", "commands": "fleet", "state-file": "fleet",
 	"fallback-targets": "fleet", "send-timeout": "fleet", "failover-after": "fleet", "probe-interval": "fleet", "confirm-failover": "fleet",
 	"retry-buffer": "fleet", "retry-max-age": "fleet", "retry-backoff-max": "fleet",
 	"retry-spool-dir": "fleet", "retry-spool-bytes": "fleet",
@@ -249,7 +249,8 @@ func main() {
 	var fleetCfg fleetConfig
 	flag.StringVar(&plantIDsRaw, "plant-ids", "plant-test-01,plant-test-02,plant-test-03", "comma-separated plant IDs (fleet mode)")
 	flag.StringVar(&resourcesFile, "resources-file", "", "JSON day profile of storage and datacenter assets added after solar in each batch (fleet mode)")
-	flag.BoolVar(&fleetCfg.resourcesOnly, "resources-only", false, "send only storage and datacenter metering without fleet fallback or command listeners")
+	flag.BoolVar(&fleetCfg.resourcesOnly, "resources-only", false, "send only storage and datacenter metering without command listeners")
+	flag.BoolVar(&fleetCfg.resourcesFailover, "resources-failover", false, "allow B metering fallback with a durable retry spool in resource-only mode")
 	flag.StringVar(&fleetCfg.listen, "listen", defaultListenAddr, "comma-separated command/metrics listen addresses (fleet mode)")
 	registerModelFlags(flag.CommandLine, &fleetCfg.modelConfig)
 	registerDeliveryFlags(flag.CommandLine, &fleetCfg.deliveryConfig)
