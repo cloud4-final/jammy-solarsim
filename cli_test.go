@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -42,7 +43,7 @@ func TestCLIRejectsModeFlags(t *testing.T) {
 		{"plant", "plants"},
 		{"plant fleet", "interval"},
 		{"rate plant", "profile asset-prefix events-per-batch csv duration warmup grace max-in-flight dry-run dry-run-batches synth-blob-bytes batch-attempts-jsonl"},
-		{"fleet", "resources-file resources-only plant-ids plant-capacity-kw plant-lat plant-lon weather-seed sky listen commands state-file fallback-targets send-timeout failover-after probe-interval retry-buffer retry-max-age retry-backoff-max curtail-ramp-pct-s curtail-delay"},
+		{"fleet", "resources-file resources-only resources-failover plant-ids plant-capacity-kw plant-lat plant-lon weather-seed sky listen commands state-file fallback-targets send-timeout failover-after probe-interval retry-buffer retry-max-age retry-backoff-max curtail-ramp-pct-s curtail-delay"},
 	}
 	for _, mode := range []string{"rate", "plant", "fleet"} {
 		for _, group := range groups {
@@ -70,6 +71,8 @@ func TestResourceFleetRejectsFallbackAndCommandOptions(t *testing.T) {
 	base := []string{"-mode=fleet", "-targets=http://127.0.0.1:19990", "-resources-only",
 		"-producer-id=resources-a", "-resources-file=profile.json"}
 	assertCLIExit2(t, "does not permit fallback", append(base, "-fallback-targets=http://127.0.0.1:19991")...)
+	assertCLIExit2(t, "requires resource-only mode, fallback targets and a durable retry spool",
+		append(base, "-fallback-targets=http://127.0.0.1:19991", "-resources-failover")...)
 	assertCLIExit2(t, "no solar or command options", append(base, "-listen=127.0.0.1:19992")...)
 }
 
@@ -110,6 +113,69 @@ func TestResourceFleetSendsOnlyResourceMetering(t *testing.T) {
 		t.Fatalf("fleet exited before emitting: %v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("fleet did not emit")
+	}
+	cancel()
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResourceFleetRetainsBatchOnFallback(t *testing.T) {
+	readBatches := func(status int) (*httptest.Server, <-chan *pb.EventBatch) {
+		batches := make(chan *pb.EventBatch, 10)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			batch := new(pb.EventBatch)
+			if err != nil || proto.Unmarshal(raw, batch) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			batches <- batch
+			w.WriteHeader(status)
+		}))
+		t.Cleanup(server.Close)
+		return server, batches
+	}
+	primary, primaryBatches := readBatches(http.StatusServiceUnavailable)
+	fallback, fallbackBatches := readBatches(http.StatusAccepted)
+	power, soc := 12.0, 40.0
+	cfg := fleetConfig{
+		targets: []string{primary.URL}, interval: time.Hour, producerID: "resources-a",
+		resourcesOnly: true, resourcesFailover: true,
+		deliveryConfig: deliveryConfig{
+			fallbackCSV: fallback.URL, failoverAfter: 1, sendTimeout: 100 * time.Millisecond,
+			confirmFailover: true, probeInterval: time.Hour, retryBuffer: 10,
+			retryMaxAge: time.Hour, retryBackoffMax: time.Second,
+			retrySpoolDir: filepath.Join(t.TempDir(), "spool"), retrySpoolBytes: 1 << 20,
+		},
+		resources: []resource{
+			{ID: "ess", Type: "ess", CapacityKWh: 100, PowerKW: []*float64{&power}, SoCPct: []*float64{&soc}},
+			{ID: "dc", Type: "datacenter", PowerKW: []*float64{&power}},
+		},
+	}
+	if err := parseFleetFlags(&cfg, ""); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- runFleet(ctx, cfg) }()
+	select {
+	case batch := <-fallbackBatches:
+		var original *pb.EventBatch
+		select {
+		case original = <-primaryBatches:
+		default:
+			t.Fatal("fallback attempted before the primary")
+		}
+		if !proto.Equal(original, batch) || len(batch.Events) != 2 ||
+			batch.Events[0].Profile != "ess" || batch.Events[1].Profile != "datacenter" {
+			t.Fatalf("fallback changed the resource metering batch: %v -> %v", original, batch)
+		}
+	case err := <-finished:
+		t.Fatalf("fleet exited before fallback: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("fleet did not send to fallback")
 	}
 	cancel()
 	if err := <-finished; err != nil {
