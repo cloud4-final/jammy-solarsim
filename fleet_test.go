@@ -366,6 +366,74 @@ func TestSameInstructionReplacesAndDifferentSums(t *testing.T) {
 	}
 }
 
+func TestTargetTrackingCompensatesForFallingAvailableOutput(t *testing.T) {
+	clock := newClock()
+	plant := "plant-test-01"
+	fleet := newFleet(testIDs, clock.now)
+	config := commandConfig{targetTracking: true, rampPctS: rampPctValue{set: true}}
+	fleet.configure(config, nil)
+	state := filepath.Join(t.TempDir(), "commands.json")
+	fleet.loadState(state)
+	fleet.outputKW(plant, 3.340, clock.now())
+	command := cmdInst("target-command", "target-instruction", plant, 1, "1.000", clock.now().Add(time.Minute))
+	if code, body := post(t, fleet, command); code != http.StatusOK {
+		t.Fatalf("command was not accepted: %d %s", code, body)
+	}
+	clock.add(5 * time.Second)
+	for _, frame := range []struct{ available, output, reduction float64 }{
+		{3.002, 2.340, 0.662}, // Match the target as sunlight falls.
+		{2.200, 2.200, 0},     // Output is already below target without control.
+		{3.750, 2.750, 1},     // Rising sunlight cannot authorize another increment.
+	} {
+		actual := fleet.outputKW(plant, frame.available, clock.now())
+		if math.Abs(actual-frame.output) > 1e-9 || math.Abs(fleet.lastMetrics[plant].curtailKW-frame.reduction) > 1e-9 {
+			t.Fatalf("available=%v: got output %v, reduction %v", frame.available, actual, fleet.lastMetrics[plant].curtailKW)
+		}
+	}
+	reopened := newFleet(testIDs, clock.now)
+	reopened.configure(config, nil)
+	reopened.loadState(state)
+	if got := reopened.outputKW(plant, 3.002, clock.now()); math.Abs(got-2.340) > 1e-9 {
+		t.Fatalf("restart changed the authorized output target: %v", got)
+	}
+	clock.add(time.Minute)
+	if got := reopened.outputKW(plant, 3.002, clock.now()); got != 3.002 {
+		t.Fatalf("expired immediate control was retained: %v", got)
+	}
+}
+
+func TestTargetTrackingWaitsForFreshReferenceAndRefusesOverlap(t *testing.T) {
+	clock := newClock()
+	plant := "plant-test-01"
+	fleet := newFleet(testIDs, clock.now)
+	fleet.configure(commandConfig{targetTracking: true, rampPctS: rampPctValue{set: true}}, nil)
+	until := clock.now().Add(2 * time.Minute)
+	first := cmdInst("c1", "i1", plant, 1, "1.000", until)
+	fleet.outputKW(plant, 3.34, clock.now())
+	clock.add(curtailReferenceMaxAge + time.Second)
+	if code, body := post(t, fleet, first); code != http.StatusServiceUnavailable || !strings.Contains(body, "reference_unavailable") {
+		t.Fatalf("stale input was not held: %d %s", code, body)
+	}
+	fleet.outputKW(plant, 3.34, clock.now())
+	if code, body := post(t, fleet, first); code != http.StatusOK {
+		t.Fatalf("retry after fresh input failed: %d %s", code, body)
+	}
+	second := cmdInst("c2", "i2", plant, 1, "1.000", until)
+	if code, body := post(t, fleet, second); code != http.StatusServiceUnavailable || !strings.Contains(body, "active_instruction") {
+		t.Fatalf("overlapping instruction was not held: %d %s", code, body)
+	}
+	if code, _ := post(t, fleet, first); code != http.StatusOK {
+		t.Fatal("replaying the approved command must return its existing ACK")
+	}
+	updated := cmdInst("c3", "i1", plant, 1, "0.500", until)
+	if code, body := post(t, fleet, updated); code != http.StatusOK {
+		t.Fatalf("same instruction revision failed: %d %s", code, body)
+	}
+	if got := fleet.outputKW(plant, 3.34, clock.now()); math.Abs(got-2.84) > 1e-9 {
+		t.Fatalf("latest instruction did not cap the reduction: %v", got)
+	}
+}
+
 func TestGenerationOrderIgnored(t *testing.T) {
 	c := newClock()
 	f := newFleet(testIDs, c.now)

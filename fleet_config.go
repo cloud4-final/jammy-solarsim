@@ -55,6 +55,9 @@ func parseFleetFlags(cfg *fleetConfig, plantIDsRaw string) error {
 	if cfg.resourcesOnly && len(cfg.fallback) != 0 && !cfg.resourcesFailover {
 		return fmt.Errorf("resource-only fleet does not permit fallback targets without -resources-failover")
 	}
+	if cfg.targetTracking && (cfg.resourcesOnly || !cfg.commands) {
+		return fmt.Errorf("curtailment target tracking requires solar command handling")
+	}
 	if cfg.interval <= 0 || cfg.interval > time.Duration(math.MaxInt64/3) || cfg.sendTimeout <= 0 || cfg.failoverAfter < 1 || cfg.probeInterval <= 0 {
 		return fmt.Errorf("fleet requires positive -interval, -send-timeout, -failover-after and -probe-interval")
 	}

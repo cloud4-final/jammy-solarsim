@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -217,6 +218,9 @@ func (s commandState) valid() bool {
 				item.FromKW < 0 || item.ToKW < 0 || item.Start.IsZero() || item.ValidUntil.IsZero() {
 				return false
 			}
+			if ref := item.ReferenceKW; ref != nil && (*ref < item.ToKW || math.IsNaN(*ref) || math.IsInf(*ref, 0)) {
+				return false
+			}
 			seenInst[item.InstructionID] = true
 		}
 	}
@@ -238,7 +242,7 @@ func (f *fleet) activeCurtailmentsFrom(all map[string][]curtailment, now time.Ti
 
 // recordCommand is called with the fleet lock held. Commit the file before
 // acknowledging the command or changing the live state.
-func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error {
+func (f *fleet) recordCommand(c commandRequest, kw float64, reference *float64, res cmdResult) error {
 	now := f.now()
 	f.pruneResults(now)
 	if len(f.results) >= commandResultLimit {
@@ -272,6 +276,7 @@ func (f *fleet) recordCommand(c commandRequest, kw float64, res cmdResult) error
 			ToKW:          kw,
 			Start:         now,
 			ValidUntil:    c.ValidUntil,
+			ReferenceKW:   reference,
 		}
 		if next.active(now, rampKWs, f.curtailDelay) {
 			kept = append(kept, next)
