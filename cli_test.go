@@ -43,7 +43,7 @@ func TestCLIRejectsModeFlags(t *testing.T) {
 		{"plant", "plants"},
 		{"plant fleet", "interval"},
 		{"rate plant", "profile asset-prefix events-per-batch csv duration warmup grace max-in-flight dry-run dry-run-batches synth-blob-bytes batch-attempts-jsonl"},
-		{"fleet", "resources-file resources-only resources-failover plant-ids plant-capacity-kw plant-lat plant-lon weather-seed sky listen commands state-file fallback-targets send-timeout failover-after probe-interval retry-buffer retry-max-age retry-backoff-max curtail-ramp-pct-s curtail-delay"},
+		{"fleet", "resources-file resources-only resources-failover plant-ids plant-capacity-kw plant-lat plant-lon weather-seed sky listen commands state-file fallback-targets send-timeout failover-after probe-interval retry-buffer retry-max-age retry-backoff-max curtail-ramp-pct-s curtail-delay curtail-target-tracking"},
 	}
 	for _, mode := range []string{"rate", "plant", "fleet"} {
 		for _, group := range groups {

@@ -16,6 +16,7 @@ import (
 )
 
 const defaultPlantCapacityKW = 20.0
+const curtailReferenceMaxAge = 30 * time.Second
 
 type commandRequest struct {
 	CommandID     string    `json:"command_id"`
@@ -38,6 +39,7 @@ type curtailment struct {
 	ToKW          float64   `json:"to_kw"`
 	Start         time.Time `json:"start"`
 	ValidUntil    time.Time `json:"valid_until"`
+	ReferenceKW   *float64  `json:"reference_kw,omitempty"`
 }
 
 func (c curtailment) appliedKW(t time.Time, rampKWs float64, delay time.Duration) float64 {
@@ -76,6 +78,8 @@ type plantMetrics struct {
 	availableKW float64
 	outputKW    float64
 	curtailKW   float64
+	sampledAt   time.Time
+	targetKW    *float64
 }
 
 type fleet struct {
@@ -91,6 +95,7 @@ type fleet struct {
 	lastMetrics       map[string]plantMetrics
 	rampPctS          float64
 	curtailDelay      time.Duration
+	targetTracking    bool
 	sender            *fleetSender
 	stateFile         string
 	syncStateDir      func(string) error
@@ -122,10 +127,11 @@ func (r *rampPctValue) Set(s string) error {
 }
 
 type commandConfig struct {
-	commands     bool
-	stateFile    string
-	rampPctS     rampPctValue
-	curtailDelay time.Duration
+	commands       bool
+	stateFile      string
+	rampPctS       rampPctValue
+	curtailDelay   time.Duration
+	targetTracking bool
 }
 
 func registerCommandFlags(fs *flag.FlagSet, c *commandConfig) {
@@ -133,9 +139,10 @@ func registerCommandFlags(fs *flag.FlagSet, c *commandConfig) {
 	fs.StringVar(&c.stateFile, "state-file", "", "persistent command state path (fleet mode)")
 	fs.Var(&c.rampPctS, "curtail-ramp-pct-s", "curtailment ramp rate in % of capacity per second, 0 for immediate (fleet mode)")
 	fs.DurationVar(&c.curtailDelay, "curtail-delay", 0, "delay before curtailment ramp starts (fleet mode)")
+	fs.BoolVar(&c.targetTracking, "curtail-target-tracking", false, "track the solar output target without exceeding the authorized reduction (fleet mode)")
 }
 
-var resultNames = []string{"acked", "stale_epoch", "unknown_asset", "invalid", "error"}
+var resultNames = []string{"acked", "stale_epoch", "unknown_asset", "invalid", "error", "target_tracking_wait"}
 
 func newFleet(ids []string, now func() time.Time) *fleet {
 	known := make(map[string]bool, len(ids))
@@ -157,6 +164,7 @@ func newFleet(ids []string, now func() time.Time) *fleet {
 func (f *fleet) configure(c commandConfig, plants []solarPlant) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.targetTracking = c.targetTracking
 	if c.rampPctS.set {
 		f.rampPctS = c.rampPctS.val
 	} else {
@@ -191,6 +199,35 @@ func writeStatus(w http.ResponseWriter, code int, status string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
+}
+
+// targetReference is called while holding the fleet lock. A revision of an
+// active instruction keeps its original reference, and different instructions
+// wait until the active instruction has released its control of the asset.
+func (f *fleet) targetReference(c commandRequest, kw float64, now time.Time) (*float64, string) {
+	var reference *float64
+	for _, item := range f.curtail[c.AssetID] {
+		if !item.active(now, f.rampKWsLocked(c.AssetID), f.curtailDelay) {
+			continue
+		}
+		if item.InstructionID != c.InstructionID || item.ReferenceKW == nil {
+			return nil, "active_instruction"
+		}
+		reference = item.ReferenceKW
+	}
+	if reference != nil {
+		if kw > *reference {
+			return nil, "reference_unavailable"
+		}
+		return reference, ""
+	}
+	sample := f.lastMetrics[c.AssetID]
+	age := now.Sub(sample.sampledAt)
+	if sample.sampledAt.IsZero() || age < 0 || age > curtailReferenceMaxAge ||
+		math.IsNaN(sample.availableKW) || math.IsInf(sample.availableKW, 0) || sample.availableKW < kw {
+		return nil, "reference_unavailable"
+	}
+	return &sample.availableKW, ""
 }
 
 func (f *fleet) handleCommand(w http.ResponseWriter, r *http.Request) {
@@ -235,12 +272,28 @@ func (f *fleet) handleCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	res := cached.cmdResult
 	if !cached.ReplayUntil.After(f.now()) {
+		var reference *float64
 		if *c.Epoch < f.maxEpoch[c.AssetID] {
 			res = cmdResult{http.StatusConflict, "stale_epoch"}
 		} else {
+			if f.targetTracking {
+				if !c.ValidUntil.After(f.now()) {
+					f.mu.Unlock()
+					writeStatus(w, http.StatusGone, "expired")
+					return
+				}
+				var reason string
+				reference, reason = f.targetReference(c, kw, f.now())
+				if reason != "" {
+					f.counts["target_tracking_wait"]++
+					f.mu.Unlock()
+					writeStatus(w, http.StatusServiceUnavailable, reason)
+					return
+				}
+			}
 			res = cmdResult{http.StatusOK, "acked"}
 		}
-		switch err := f.recordCommand(c, kw, res); err {
+		switch err := f.recordCommand(c, kw, reference, res); err {
 		case nil:
 			f.counts[res.Status]++
 		case errCommandCapacity:
@@ -289,6 +342,12 @@ func (f *fleet) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	for _, id := range f.ids {
 		fmt.Fprintf(&b, "jammy_solarsim_plant_curtailment_kw{asset_id=%q} %g\n", id, f.lastMetrics[id].curtailKW)
 	}
+	b.WriteString("# TYPE jammy_solarsim_plant_target_output_kw gauge\n")
+	for _, id := range f.ids {
+		if target := f.lastMetrics[id].targetKW; target != nil {
+			fmt.Fprintf(&b, "jammy_solarsim_plant_target_output_kw{asset_id=%q} %g\n", id, *target)
+		}
+	}
 	b.WriteString("# TYPE jammy_solarsim_build_info gauge\n")
 	fmt.Fprintf(&b, "jammy_solarsim_build_info{version=%q,revision=%q} 1\n", version, buildRevision())
 	if f.sender != nil {
@@ -304,11 +363,20 @@ func (f *fleet) outputKW(id string, availableKW float64, t time.Time) float64 {
 	defer f.mu.Unlock()
 	rampKWs := f.rampKWsLocked(id)
 	var sum float64
+	var targetKW *float64
 	items := f.curtail[id]
 	kept := items[:0]
 	for _, c := range items {
 		applied := c.appliedKW(t, rampKWs, f.curtailDelay)
-		sum += applied
+		reduction := applied
+		if c.ReferenceKW != nil {
+			target := math.Max(0, *c.ReferenceKW-c.ToKW)
+			reduction = math.Min(math.Min(applied, c.ToKW), math.Max(0, availableKW-target))
+			if t.Before(c.ValidUntil) {
+				targetKW = &target
+			}
+		}
+		sum += reduction
 		if t.Before(c.ValidUntil) || applied > 0 {
 			kept = append(kept, c)
 		}
@@ -323,7 +391,7 @@ func (f *fleet) outputKW(id string, availableKW float64, t time.Time) float64 {
 	if availableKW >= 0 {
 		out = math.Min(out, availableKW)
 	}
-	f.lastMetrics[id] = plantMetrics{availableKW: availableKW, outputKW: out, curtailKW: sum}
+	f.lastMetrics[id] = plantMetrics{availableKW: availableKW, outputKW: out, curtailKW: sum, sampledAt: t, targetKW: targetKW}
 	return out
 }
 
