@@ -8,16 +8,17 @@ import (
 )
 
 type fleetConfig struct {
-	ids               []string
-	targets           []string
-	alternates        [][]string
-	listen            string
-	interval          time.Duration
-	compress          string
-	producerID        string
-	resources         []resource
-	resourcesOnly     bool
-	resourcesFailover bool
+	ids                []string
+	targets            []string
+	alternates         [][]string
+	listen             string
+	interval           time.Duration
+	compress           string
+	producerID         string
+	resources          []resource
+	resourcesOnly      bool
+	resourcesFailover  bool
+	resourcesStateFile string
 	modelConfig
 	deliveryConfig
 	commandConfig
@@ -54,6 +55,9 @@ func parseFleetFlags(cfg *fleetConfig, plantIDsRaw string) error {
 	}
 	if cfg.resourcesOnly && len(cfg.fallback) != 0 && !cfg.resourcesFailover {
 		return fmt.Errorf("resource-only fleet does not permit fallback targets without -resources-failover")
+	}
+	if cfg.resourcesStateFile != "" && !cfg.resourcesOnly {
+		return fmt.Errorf("-resources-state-file is available only with -resources-only")
 	}
 	if cfg.targetTracking && (cfg.resourcesOnly || !cfg.commands) {
 		return fmt.Errorf("curtailment target tracking requires solar command handling")
