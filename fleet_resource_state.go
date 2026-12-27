@@ -113,7 +113,7 @@ func (s *virtualResources) apply(event *pb.Event) error {
 		if err != nil {
 			return err
 		}
-		log.Printf("virtual_dc_baseline event_id=%q t_ms=%d instruction_id=%q base_kw=%.9g workload_kw=%.9g",
+		log.Printf("virtual_dc_baseline event_id=%q t_ms=%d instruction_id=%q base_kw=%.17g workload_kw=%.17g",
 			event.EventId, event.EventTimeUnixMs, job.InstructionID, base, job.PowerKW)
 		event.Payload = payload
 	}
