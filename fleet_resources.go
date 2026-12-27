@@ -102,18 +102,21 @@ func allWithin(values []*float64, points int, lowest, highest float64, allowGaps
 	return present
 }
 
-func (r resource) event(batchID string, position int, t time.Time) (*pb.Event, error) {
+func (r resource) event(batchID string, position int, t time.Time, suppliedESS bool) (*pb.Event, error) {
 	local := t.In(kst)
 	minute := local.Hour()*60 + local.Minute()
 	at := minute * len(r.PowerKW) / minutesPerDay
 	power := r.PowerKW[at]
-	if power == nil {
+	if power == nil && !suppliedESS {
 		return nil, nil
 	}
 	var reading proto.Message
 	if r.Type == "ess" {
-		reading = &pb.EssReading{AssetId: r.ID, PowerKw: *power, SocPct: *r.SoCPct[at],
-			CapacityKwh: r.CapacityKWh, Status: pb.Status_STATUS_OK}
+		ess := &pb.EssReading{AssetId: r.ID, CapacityKwh: r.CapacityKWh, Status: pb.Status_STATUS_OK}
+		if power != nil {
+			ess.PowerKw, ess.SocPct = *power, *r.SoCPct[at]
+		}
+		reading = ess
 	} else {
 		reading = &pb.DatacenterReading{AssetId: r.ID, PowerKw: *power, Status: pb.Status_STATUS_OK}
 	}

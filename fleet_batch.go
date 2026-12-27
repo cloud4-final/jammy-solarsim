@@ -52,12 +52,17 @@ func buildFleetBatch(f *fleet, src telemetry, cfg fleetConfig, nonce string, seq
 			SchemaVersion: 1, EventTimeUnixMs: nowMs, Payload: payload,
 		})
 	}
+	state := readResourceState(cfg.resourcesStateFile, t)
 	for i, r := range cfg.resources {
-		event, err := r.event(batchID, len(cfg.ids)+i+1, t)
+		suppliedESS := r.ID == "ess-test-01" && r.Type == "ess" && state != nil && state.ESS != nil && state.ESS.valid()
+		event, err := r.event(batchID, len(cfg.ids)+i+1, t, suppliedESS)
 		if err != nil {
 			return nil, err
 		}
 		if event != nil {
+			if err := state.apply(event); err != nil {
+				return nil, err
+			}
 			eb.Events = append(eb.Events, event)
 		}
 	}
